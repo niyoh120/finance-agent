@@ -92,45 +92,71 @@ const $ = (id) => document.getElementById(id);
 
 function fmtDuration(sec) {
   if (sec === undefined || sec === null) return "";
-  if (sec <= 0) return "已过期";
+  // 不在这里判“已过期”：sec 是整秒截断值（API 保证非负），死线前最后不足 1 秒
+  // 会截成 0；过期与否统一由 status.chain_expired 决定（见 fmtRemaining）。
   const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
   if (d > 0) return d + " 天 " + h + " 小时";
   if (h > 0) return h + " 小时 " + m + " 分钟";
-  return m + " 分钟";
+  if (m > 0) return m + " 分钟";
+  return "不足 1 分钟";
+}
+
+function fmtChainExpiry(iso) {
+  if (!iso) return "未知";
+  return new Date(iso).toLocaleString();
+}
+
+function appendKv(detail, label, value) {
+  const div = document.createElement("div");
+  div.className = "kv";
+  div.innerHTML = "<span class='muted'>" + label + "</span><span>" + value + "</span>";
+  detail.appendChild(div);
+}
+
+function appendChainRows(detail, status) {
+  appendKv(detail, "本次授权（链起点）", fmtChainExpiry(status.chain_started_at));
+  appendKv(detail, "授权链到期（需重授权）",
+    fmtChainExpiry(status.chain_expires_at) + "（剩余 " + fmtRemaining(status) + "）");
+}
+
+function fmtRemaining(status) {
+  // 过期文案以 chain_expired 为准：chain_remaining_seconds 是整秒截断值，
+  // 死线前最后不足 1 秒会截成 0，不能据此判“已过期”。
+  return status.chain_expired ? "已过期" : fmtDuration(status.chain_remaining_seconds);
 }
 
 function render(status) {
   const badge = $("badge"), detail = $("detail");
   if (!status.credentials_configured) {
     badge.className = "badge bad"; badge.textContent = "未配置凭据";
-    detail.textContent = "需要设置 FA_SCHWAB_APP_KEY / FA_SCHWAB_APP_SECRET 环境变量。";
-    return;
-  }
-  if (!status.authenticated) {
+    detail.textContent = "需要设置 FA_SCHWAB_APP_KEY / FA_SCHWAB_APP_SECRET 环境变量（补齐后才能重新授权）。";
+  } else if (!status.authenticated) {
     badge.className = "badge bad"; badge.textContent = "未认证";
     detail.textContent = "完成下方两步授权后即可使用数据接口。";
   } else if (status.keepalive && status.keepalive.chain_dead) {
     badge.className = "badge bad"; badge.textContent = "Refresh token 链已被 Schwab 拒绝";
     detail.textContent = "token 已被服务端判死（空闲超窗，或授权后的 7 天绝对死线到），"
-      + "保活已暂停；请立即重新走一遍授权流程，成功后自动恢复。";
+      + "保活已暂停；请立即重新走一遍授权流程（勾选强制重新授权），成功后自动恢复。";
   } else if (status.refresh_token_expired) {
     badge.className = "badge warn"; badge.textContent = "Refresh token 已过期";
-    detail.textContent = "请重新走一遍授权流程。";
+    detail.textContent = "请重新走一遍授权流程（勾选强制重新授权）。";
+  } else if (status.chain_expired) {
+    badge.className = "badge bad"; badge.textContent = "授权链已过预计到期时间";
+    detail.textContent = "授权链已于 " + fmtChainExpiry(status.chain_expires_at)
+      + " 到达预计死线，随时会被 Schwab 拒绝；请尽快重新走一遍授权流程（勾选强制重新授权）。";
+  } else if (status.chain_expiring_soon) {
+    badge.className = "badge warn"; badge.textContent = "即将需要重新授权";
+    detail.textContent = "授权链将在 " + fmtChainExpiry(status.chain_expires_at)
+      + " 到期（剩余 " + fmtRemaining(status) + "），"
+      + "请在此之前重新走一遍授权流程（勾选强制重新授权）。";
   } else {
     badge.className = "badge ok"; badge.textContent = "已认证";
     detail.textContent = "";
-    const rows = [
-      ["Access token 剩余", fmtDuration(status.access_token_ttl_seconds)],
-      ["Refresh token 剩余", fmtDuration(status.refresh_token_ttl_seconds)],
-    ];
-    for (const [k, v] of rows) {
-      if (!v) continue;
-      const div = document.createElement("div");
-      div.className = "kv";
-      div.innerHTML = "<span class='muted'>" + k + "</span><span>" + v + "</span>";
-      detail.appendChild(div);
-    }
   }
+  // 链时间渲染独立于上面的状态分支：故障态（含凭据缺失）下用户最需要的正是
+  // “上次何时授权、何时到期”。严格判断 chain_meta_missing === false：非 2xx 错误
+  // 体、代理错误页等非 status 载荷没有这个字段，undefined 不得触发渲染。
+  if (status.chain_meta_missing === false) appendChainRows(detail, status);
   const ka = status.keepalive || {};
   const lines = ["保活周期: 每 " + (ka.interval_hours ?? "?") + " 小时自动轮换 refresh token"];
   if (ka.last_refresh) lines.push("上次轮换: " + new Date(ka.last_refresh).toLocaleString());
@@ -140,11 +166,39 @@ function render(status) {
   $("keepalive").textContent = lines.join("\\n");
 }
 
+function showUnreachable(reason) {
+  // 接口不可用：清空上一次渲染的详情与保活区，避免陈旧的链时间 / “保活已暂停”
+  // 残留在错误徽标下误导判断。
+  $("badge").className = "badge bad"; $("badge").textContent = "状态接口不可用";
+  $("detail").textContent = reason;
+  $("keepalive").className = "msg";
+  $("keepalive").textContent = "";
+}
+
 async function refresh() {
+  let response;
   try {
-    render(await (await fetch("/api/v1/status")).json());
+    response = await fetch("/api/v1/status");
   } catch (e) {
-    $("badge").className = "badge bad"; $("badge").textContent = "服务不可达";
+    showUnreachable("无法连接服务：" + e);
+    return;
+  }
+  // 非 2xx 的 JSON 错误体（如代理 503 {"detail":...}）不是 status 载荷：
+  // 渲染它会把 undefined 字段误判成“未配置凭据”并渲染空链时间。
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const body = await response.json();
+      detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail || body);
+    } catch (_) {}
+    const http = "GET /api/v1/status 返回 " + response.status + " " + response.statusText;
+    showUnreachable(http + (detail ? "：" + detail : ""));
+    return;
+  }
+  try {
+    render(await response.json());
+  } catch (e) {
+    showUnreachable("状态数据无法解析：" + e);
   }
 }
 
@@ -167,8 +221,14 @@ async function startAuth() {
     const force = $("force").checked ? "?force=true" : "";
     const response = await fetch("/api/v1/auth/start" + force, { method: "POST" });
     if (response.status === 409) {
-      msg.className = "msg good";
-      msg.textContent = "已有有效 token，无需重新授权。如需强制重授权，勾选上方选项。";
+      // 409 只代表本地时间戳看 token 还活着；链临近/已过死线时重授权恰恰是该做的事。
+      const st = response.json ? await response.json().catch(() => null) : null;
+      const s = st && st.detail && st.detail.status;
+      const needsReauth = !!(s && s.chain_expiring_soon);
+      msg.className = "msg " + (needsReauth ? "err" : "good");
+      msg.textContent = needsReauth
+        ? "授权链临近或已过预计到期时间，需要重新授权：请勾选上方“强制重新授权”后再点一次。"
+        : "已有有效 token，无需重新授权。如需强制重授权，勾选上方选项。";
       return;
     }
     if (!response.ok) { await showHttpError(msg, response); return; }

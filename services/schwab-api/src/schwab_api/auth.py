@@ -126,6 +126,9 @@ def refresh_token_alive(row: TokenRow, now: datetime.datetime | None = None) -> 
 def status_payload(config: "Config", store: "TokenStore", runtime: "RuntimeState | None") -> dict:
     """Token/keepalive state for ``GET /api/v1/status`` and the auth UI."""
     now = now_utc()
+    # 未认证 / store 读取失败时不带链时间，但 chain_meta_missing 必须始终存在：
+    # 页面与监控都以它为准判断“是否有可用链元数据”，字段时有时无会让消费方
+    # 把 undefined 误当成“有数据”。
     keepalive: dict = {
         "interval_hours": config.keepalive_interval_hours,
         "last_refresh": runtime.last_refresh.isoformat() if runtime and runtime.last_refresh else None,
@@ -139,6 +142,7 @@ def status_payload(config: "Config", store: "TokenStore", runtime: "RuntimeState
         "authenticated": False,
         "credentials_configured": config.credentials_configured,
         "callback_url": config.callback_url,
+        "chain_meta_missing": True,  # 有 token 且有元数据时被 _chain_payload 覆盖
         "keepalive": keepalive,
     }
     try:
@@ -170,6 +174,13 @@ def _chain_payload(store: "TokenStore", now: datetime.datetime) -> dict:
     锚定最后一次完整登录，轮换无法延长 —— 只能看这里的 chain 字段。
     ``chain_started_at`` 缺失（旧库升级/被清）时置 ``chain_meta_missing=true``，
     监控应退回保守策略（按最后已知登录时间估计或尽快重授权）。
+
+    两个标志的关系：``chain_expiring_soon`` 是纯上界（剩余 <= 2 天，**包含**
+    已过期），与 ``keepalive.chain_dead`` 一起构成监控告警条件，任何时刻只要
+    链需要重授权就至少有一个为真；``chain_expired``（已达预计死线）是其子集，
+    仅供页面区分“请在到期前重授权”与“已过预计死线、尽快重授权”的文案。
+    死线是名义值，Schwab 可能提前或延后执行；过期后链在 Schwab 真正拒绝前
+    仍可能可用，所以过期态不是错误态。
     """
     chain_started = None
     try:
@@ -186,6 +197,7 @@ def _chain_payload(store: "TokenStore", now: datetime.datetime) -> dict:
         "chain_expires_at": expires_at.isoformat(),
         "chain_age_seconds": max(0, int((now - chain_started).total_seconds())),
         "chain_remaining_seconds": max(0, int(remaining)),
+        "chain_expired": remaining <= 0,
         "chain_expiring_soon": remaining <= CHAIN_EXPIRY_WARNING.total_seconds(),
     }
 

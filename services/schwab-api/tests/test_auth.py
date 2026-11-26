@@ -142,6 +142,33 @@ def test_status_reports_chain_countdown(client, store):
     assert payload["chain_started_at"] == started.isoformat()
     assert 2 * 86400 - 60 < payload["chain_remaining_seconds"] <= 2 * 86400
     assert payload["chain_expiring_soon"] is True  # 剩余 ~2 天，已进入预警窗口
+    assert payload["chain_expired"] is False
+
+
+def test_status_chain_expired_implies_expiring_soon(client, store):
+    """评审回归：预计死线前后两个标志的包含关系与告警完备性。
+    chain_expiring_soon 是纯上界（剩余 <= 2 天，含已过期），保证死线已过、
+    Schwab 尚未拒绝（chain_dead 仍为 false）的窗口里监控不会静默；
+    chain_expired（已达预计死线）是其子集，仅供页面分流文案。
+    """
+    store.write(make_row())
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    store.write_chain_started_at(now - datetime.timedelta(days=7) + datetime.timedelta(minutes=5))
+    before = client.get("/api/v1/status").json()
+    assert before["chain_expired"] is False
+    assert before["chain_expiring_soon"] is True  # 死线前 5 分钟：临近预警
+
+    store.write_chain_started_at(now - datetime.timedelta(days=7) - datetime.timedelta(minutes=5))
+    after = client.get("/api/v1/status").json()
+    assert after["chain_expired"] is True  # 死线后 5 分钟：已达预计死线
+    assert after["chain_expiring_soon"] is True  # 过期后仍保持告警，直到 chain_dead 接棒
+    assert after["keepalive"]["chain_dead"] is False
+    assert after["chain_remaining_seconds"] == 0
+
+    # 监控告警条件 README 约定为 chain_expiring_soon OR chain_dead，任何时刻完备。
+    for payload in (before, after):
+        assert payload["chain_expiring_soon"] or payload["keepalive"]["chain_dead"]
 
 
 def test_status_chain_not_expiring_soon_when_fresh(client, store):
