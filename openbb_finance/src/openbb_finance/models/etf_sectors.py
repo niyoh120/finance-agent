@@ -5,18 +5,18 @@ from __future__ import annotations
 from typing import Any
 
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.etf_sectors import (
     EtfSectorsData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import fetch_fmp_collected
 
 
-class FinanceEtfSectorsQueryParams(ConvexValueQueryParams):
+class FinanceEtfSectorsQueryParams(QueryParams):
     """ETF sector weightings query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
@@ -32,8 +32,11 @@ class FinanceEtfSectorsData(EtfSectorsData):
     weight: float = Field(description="Sector weight (percentage).")
 
 
+@command("etf.sectors", "ETF 行业权重（ConvexValue/FMP）")
 class FinanceEtfSectorsFetcher(Fetcher[FinanceEtfSectorsQueryParams, list[FinanceEtfSectorsData]]):
     """Fetcher for ConvexValue/FMP ETF sector weightings."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceEtfSectorsQueryParams:
@@ -45,8 +48,8 @@ class FinanceEtfSectorsFetcher(Fetcher[FinanceEtfSectorsQueryParams, list[Financ
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
-        return await cv.fetch_fmp("etf/sector-weightings", symbol=query.symbol)
+        del credentials
+        return await fetch_fmp_collected("etf/sector-weightings", kwargs.get("collector"), symbol=query.symbol)
 
     @staticmethod
     def transform_data(
@@ -55,6 +58,4 @@ class FinanceEtfSectorsFetcher(Fetcher[FinanceEtfSectorsQueryParams, list[Financ
         **kwargs: Any,
     ) -> list[FinanceEtfSectorsData]:
         del query, kwargs
-        if not data:
-            raise EmptyDataError()
         return [FinanceEtfSectorsData.model_validate(row) for row in data]

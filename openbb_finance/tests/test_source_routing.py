@@ -40,10 +40,10 @@ async def test_equity_search_routes_tdx_before_tickflow():
     assert result == [{"symbol": "600519.XSHG", "name": "贵州茅台", "source": "tickflow"}]
 
 
-async def test_index_snapshots_only_uses_tickflow():
+async def test_index_snapshots_falls_back_tickflow_then_eastmoney():
     class FakeRegistry:
         def ordered_by_names(self, names):
-            assert names == ["tickflow"]
+            assert names == ["tickflow", "eastmoney"]
             return [FakeSource(name) for name in names]
 
     query = FinanceIndexSnapshotsFetcher.transform_query({"region": "cn"})

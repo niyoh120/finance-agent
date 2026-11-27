@@ -14,7 +14,12 @@ from openbb_finance.sources.base import DataType, Market, SourceError
 from openbb_finance.sources.symbols import cn_plain_symbol, to_openbb_symbol
 
 _CALENDAR_GROUP_DATE_KEY = "_calendar_group_date"
-_DEFAULT_NEWS_LIMIT = 50
+#: Largest page size each futunn news endpoint accepts (verified 2026-10-27 against the live API):
+#: news_search rejects ``size > 50`` with an HTTP-200 business error (``code=1``,
+#: "size不能超过50"), get-flash-list accepts at least 200. ``limit=None`` requests
+#: the maximum page and keeps every record.
+_COMPANY_NEWS_MAX_PAGE_SIZE = 50
+_WORLD_NEWS_MAX_PAGE_SIZE = 200
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -51,16 +56,21 @@ class FutunnSource:
         return [_normalize_calendar(item) for item in records]
 
     async def fetch_news(self, query: str | None, limit: int | None) -> list[dict[str, Any]]:
-        requested_limit = limit or _DEFAULT_NEWS_LIMIT
+        """Keyword news search; ``limit=None`` fetches the maximum page and keeps everything."""
+        page_size = min(limit, _COMPANY_NEWS_MAX_PAGE_SIZE) if limit is not None else _COMPANY_NEWS_MAX_PAGE_SIZE
         keyword = _to_futunn_news_keyword(query)
-        params = {"keyword": keyword, "size": requested_limit, "sort_type": 2}
+        params = {"keyword": keyword, "size": page_size, "sort_type": 2}
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.get("https://ai-news-search.futunn.com/news_search", params=params)
         if response.is_error:
             raise SourceError(f"Futunn news request failed: {response.status_code}")
         payload = response.json()
+        if isinstance(payload, dict) and payload.get("code") not in (None, 0):
+            # HTTP 200 business error (e.g. invalid size): a failed request, never a valid empty response.
+            raise SourceError(f"Futunn news search returned business error code={payload.get('code')}")
         records = payload.get("data", payload.get("list", [])) if isinstance(payload, dict) else []
-        return [_normalize_news(item, query=query) for item in records[:requested_limit]]
+        news = [_normalize_news(item, query=query) for item in records]
+        return news[:limit] if limit is not None else news
 
     async def fetch_world_news(
         self,
@@ -68,15 +78,18 @@ class FutunnSource:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> list[dict[str, Any]]:
-        requested_limit = limit or _DEFAULT_NEWS_LIMIT
-        params = {"pageSize": requested_limit}
+        page_size = min(limit, _WORLD_NEWS_MAX_PAGE_SIZE) if limit is not None else _WORLD_NEWS_MAX_PAGE_SIZE
+        params = {"pageSize": page_size}
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://news.futunn.com/"}
         async with httpx.AsyncClient(timeout=30.0, headers=headers) as client:
             response = await client.get("https://news.futunn.com/news-site-api/main/get-flash-list", params=params)
         if response.is_error:
             raise SourceError(f"Futunn world news request failed: {response.status_code}")
-        records = _extract_flash_news_records(response.json())
-        news = [_normalize_news(item) for item in records[:requested_limit]]
+        payload = response.json()
+        if isinstance(payload, dict) and payload.get("code") not in (None, 0):
+            raise SourceError(f"Futunn flash list returned business error code={payload.get('code')}")
+        records = _extract_flash_news_records(payload)
+        news = [_normalize_news(item) for item in records]
         if start_date or end_date:
             news = [
                 item
@@ -84,7 +97,7 @@ class FutunnSource:
                 if (start_date is None or item["date"].date() >= start_date)
                 and (end_date is None or item["date"].date() <= end_date)
             ]
-        return news
+        return news[:limit] if limit is not None else news
 
 
 def _optional_value(*values: Any) -> Any:

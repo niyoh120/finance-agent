@@ -34,6 +34,7 @@ import httpx
 from openbb_finance.config import SourceConfig
 from openbb_finance.sources.base import (
     DataType,
+    EmptyResponseError,
     Market,
     PriceQuery,
     SourceError,
@@ -863,7 +864,8 @@ def _is_futures_like(symbol: str) -> bool:
 
 def _match_quote_row(rows: list[dict[str, Any]], service_market: str, service_code: str, symbol: str) -> dict[str, Any]:
     if not rows:
-        raise SourceError(f"TDX quote returned no data for {symbol}")
+        # HTTP 200 with an empty payload: a valid empty response, not a failed request.
+        raise EmptyResponseError(f"TDX quote returned no data for {symbol}")
     for row in rows:
         if str(row.get("market") or "") == service_market and str(row.get("code") or "") == service_code:
             return row

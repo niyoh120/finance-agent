@@ -7,14 +7,18 @@ from typing import Any
 
 from openbb_core.provider.abstract.fetcher import Fetcher
 from openbb_core.provider.standard_models.world_news import WorldNewsData, WorldNewsQueryParams
-from openbb_core.provider.utils.errors import EmptyDataError
 
 from openbb_finance.aggregator import aggregate_records
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.models._routed import collector_from, resolve_registry
+from openbb_finance.models._transforms import head
 
 
+@command("news.world", "全球新闻（多源聚合）")
 class FinanceWorldNewsFetcher(Fetcher[WorldNewsQueryParams, list[WorldNewsData]]):
     """Fetcher for multi-source merged world news."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> WorldNewsQueryParams:
@@ -27,17 +31,23 @@ class FinanceWorldNewsFetcher(Fetcher[WorldNewsQueryParams, list[WorldNewsData]]
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
-        sources = registry.ordered_by_names(["finnhub", "futunn", "openbb"])
+        registry = resolve_registry(kwargs)
+        collector = collector_from(kwargs)
+        sources = [
+            s for s in registry.ordered_by_names(["finnhub", "futunn", "openbb"]) if hasattr(s, "fetch_world_news")
+        ]
         start_date = query.start_date
         end_date = query.end_date or dateType.today()
 
+        # ``limit`` is a total across the merged result, applied in transform_data;
+        # each source is asked for its maximum page so aggregation sees everything.
         async def fetch(source: Any) -> list[dict[str, Any]]:
-            if hasattr(source, "fetch_world_news"):
-                return await source.fetch_world_news(query.limit, start_date, end_date)
-            return []
+            records = await source.fetch_world_news(None, start_date, end_date)
+            if collector is not None:
+                (collector.record_empty if not records else collector.record_success)(source.name)
+            return records
 
-        return await aggregate_records(sources, fetch, key_fields=("date", "title"))
+        return await aggregate_records(sources, fetch, key_fields=("date", "title"), collector=collector)
 
     @staticmethod
     def transform_data(
@@ -45,9 +55,8 @@ class FinanceWorldNewsFetcher(Fetcher[WorldNewsQueryParams, list[WorldNewsData]]
         data: list[dict[str, Any]],
         **kwargs: Any,
     ) -> list[WorldNewsData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
+        del kwargs
+        data = head(data, query.limit)
         return [
             WorldNewsData(
                 date=row["date"],

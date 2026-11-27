@@ -7,16 +7,18 @@ from datetime import datetime
 from typing import Any, Literal
 
 import pandas as pd
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.data import Data
 from openbb_core.provider.abstract.fetcher import Fetcher
 from openbb_core.provider.abstract.query_params import QueryParams
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field, field_validator
 
-from openbb_finance.models.equity_historical import (
-    FinanceEquityHistoricalFetcher,
-    FinanceEquityHistoricalQueryParams,
-)
+from openbb_finance.commands import command
+from openbb_finance.executor import run_fetcher
+from openbb_finance.intraday import with_partial_bar_metadata
+from openbb_finance.models._routed import collector_from
+from openbb_finance.models._transforms import tail
+from openbb_finance.models.equity_historical import FinanceEquityHistoricalFetcher
 
 IndicatorName = Literal["rsi", "macd", "sma", "ema", "bbands", "atr", "stoch", "vwap"]
 
@@ -44,6 +46,9 @@ class FinanceTechnicalIndicatorsQueryParams(QueryParams):
     atr_length: int = Field(default=14, ge=1, description="ATR lookback period.")
     stoch_k: int = Field(default=14, ge=1, description="Stochastic oscillator K period.")
     stoch_d: int = Field(default=3, ge=1, description="Stochastic oscillator D period.")
+    limit: int | None = Field(
+        default=None, ge=1, description="Keep only the newest N bars (applied locally after indicators are computed)."
+    )
 
     @field_validator("sma_lengths", "ema_lengths")
     @classmethod
@@ -82,10 +87,13 @@ class FinanceTechnicalIndicatorsData(Data):
     vwap: float | None = Field(default=None, description="Volume weighted average price.")
 
 
+@command("technical.indicators", "技术指标（基于路由历史价格计算）；limit 取最新 N 根")
 class FinanceTechnicalIndicatorsFetcher(
     Fetcher[FinanceTechnicalIndicatorsQueryParams, list[FinanceTechnicalIndicatorsData]]
 ):
     """Fetcher for technical indicators computed from routed historical prices."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceTechnicalIndicatorsQueryParams:
@@ -97,18 +105,24 @@ class FinanceTechnicalIndicatorsFetcher(
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        price_query = FinanceEquityHistoricalQueryParams(
-            symbol=query.symbol,
-            start_date=query.start_date,
-            end_date=query.end_date,
-            interval=query.interval,
-            adjusted=query.adjusted,
+        # The nested historical Fetcher runs through the unified executor (stages 1-2,
+        # same entry point the options-chain enrichment uses) and shares this command's
+        # collector, so its per-source outcomes are reported under the same command.
+        registry = kwargs.get("registry")
+        price_result = await run_fetcher(
+            FinanceEquityHistoricalFetcher,
+            {
+                "symbol": query.symbol,
+                "start_date": query.start_date.isoformat() if query.start_date else None,
+                "end_date": query.end_date.isoformat() if query.end_date else None,
+                "interval": query.interval,
+                "adjusted": query.adjusted,
+            },
+            source="equity.price.historical",
+            collector=collector_from(kwargs),
+            extra_kwargs={"registry": registry} if registry is not None else None,
         )
-        rows = await FinanceEquityHistoricalFetcher.aextract_data(
-            price_query,
-            credentials=credentials,
-            **kwargs,
-        )
+        rows = price_result.to_dicts()
         if not rows:
             return []
 
@@ -121,11 +135,16 @@ class FinanceTechnicalIndicatorsFetcher(
         query: FinanceTechnicalIndicatorsQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceTechnicalIndicatorsData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceTechnicalIndicatorsData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceTechnicalIndicatorsData]]:
+        del kwargs
+        rows = tail(data, query.limit)
+        meta: dict[str, Any] = {"returned": len(rows), "filtered": len(data), "indicators": list(query.indicators)}
+        if len(rows) < len(data):
+            meta["truncated"] = True
+        with_partial_bar_metadata(meta, query.symbol, rows)
+        return AnnotatedResult(
+            result=[FinanceTechnicalIndicatorsData.model_validate(row) for row in rows], metadata=meta
+        )
 
 
 def _compute_indicators(frame: pd.DataFrame, query: FinanceTechnicalIndicatorsQueryParams) -> None:

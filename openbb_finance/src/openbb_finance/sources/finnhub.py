@@ -8,9 +8,8 @@ from typing import Any
 import httpx
 
 from openbb_finance.config import SourceConfig
-from openbb_finance.sources.base import DataType, Market, SourceError
+from openbb_finance.sources.base import DataType, Market, SourceError, SourceSkippedError
 
-_DEFAULT_NEWS_LIMIT = 50
 _DEFAULT_COMPANY_NEWS_DAYS = 7
 
 
@@ -28,9 +27,9 @@ class FinnhubSource:
         return data_type == "news" and market in {"us", "global"}
 
     async def fetch_news(self, query: str | None, limit: int | None) -> list[dict[str, Any]]:
+        """Company news for the last week; ``limit=None`` keeps every record."""
         if not query:
             return []
-        requested_limit = limit or _DEFAULT_NEWS_LIMIT
         end_date = date.today()
         start_date = end_date - timedelta(days=_DEFAULT_COMPANY_NEWS_DAYS)
         records = await self._get(
@@ -43,7 +42,8 @@ class FinnhubSource:
         )
         if not isinstance(records, list):
             return []
-        return [_normalize_news(item) for item in records[:requested_limit] if isinstance(item, dict)]
+        news = [_normalize_news(item) for item in records if isinstance(item, dict)]
+        return news[:limit] if limit is not None else news
 
     async def fetch_world_news(
         self,
@@ -51,7 +51,6 @@ class FinnhubSource:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> list[dict[str, Any]]:
-        requested_limit = limit or _DEFAULT_NEWS_LIMIT
         records = await self._get("/news", {"category": "general"})
         if not isinstance(records, list):
             return []
@@ -63,11 +62,11 @@ class FinnhubSource:
                 if (start_date is None or item["date"].date() >= start_date)
                 and (end_date is None or item["date"].date() <= end_date)
             ]
-        return news[:requested_limit]
+        return news[:limit] if limit is not None else news
 
     async def _get(self, path: str, params: dict[str, Any]) -> Any:
         if not self.api_key:
-            raise SourceError("Finnhub API key is required")
+            raise SourceSkippedError("Finnhub API key is required")
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.get(
                 f"{self.base_url}{path}",

@@ -1,12 +1,13 @@
 """Options-chain query model, validation, and pure post-processing.
 
-Shared brain of ``derivatives.options.chain`` for the direct CLI command and
-the batch executor: explicit request types, named constants, strict parameter
-validation, date-window resolution, Schwab record normalization, CV field-
-enrichment preparation/apply, and ATM strike selection. Network access and
-output shaping live in :mod:`openbb_agent_cli.executors`; everything here is
-pure (no I/O). The single UTC ``as_of_date`` freeze happens once per request
-in :func:`build_options_chain_request`.
+Shared brain of the ``derivatives.options.chain`` library command: explicit
+request types, named constants, strict parameter validation, date-window
+resolution, Schwab record normalization, CV field-enrichment
+preparation/apply, and ATM strike selection. Everything here is pure (no
+I/O); the network path lives in
+``openbb_finance.models.derivatives_options_chain``. The single UTC
+``as_of_date`` freeze happens once per request in
+:func:`build_options_chain_request`.
 
 Contract-set invariant: the Schwab chain is the ONLY source of contracts.
 CV participates purely as a field-filler for Schwab-matched keys, so the
@@ -51,10 +52,8 @@ SORT_FIELDS: tuple[str, ...] = (
 )
 OPTION_TYPES: tuple[str, ...] = ("call", "put")
 
-#: Output row cap: direct CLI default vs batch sub-query default. An explicit
-#: ``limit=0`` means "all filtered contracts".
-CLI_DEFAULT_LIMIT = 50
-BATCH_DEFAULT_LIMIT = 100
+#: Output row cap default; an explicit ``limit=0`` means "all filtered contracts".
+DEFAULT_LIMIT = 50
 
 #: Contract identity: the cross-source match key and the Schwab anchor.
 IDENTITY_FIELDS: tuple[str, ...] = ("expiration", "strike", "option_type")
@@ -98,23 +97,6 @@ ENRICHABLE_FIELDS: frozenset[str] = frozenset(
         "fetched_at",
     }
 )
-
-# ---- batch param surface -----------------------------------------------------
-
-#: Batch params accepted by the options.chain sub-query.
-BATCH_CHAIN_FIELDS: frozenset[str] = frozenset(
-    {"symbol", "expiration", "dte_min", "dte_max", "atm", "option_type", "sort_by", "sort_dir", "limit"}
-)
-
-#: Legacy batch params removed by the redesign, with their migration hint.
-REMOVED_FIELD_HINTS: dict[str, str] = {
-    "dte": "use dte_min/dte_max",
-    "min_dte": "use dte_min",
-    "strike_count": "use atm",
-    "range": "removed (Schwab-side range filter)",
-    "range_": "removed (Schwab-side range filter)",
-    "strategy": "removed (Schwab-side strategy filter)",
-}
 
 # ---- request types -----------------------------------------------------------
 
@@ -314,13 +296,14 @@ def build_options_chain_request(
     option_type: Any = None,
     sort_by: Any = DEFAULT_SORT_BY,
     sort_dir: Any = DEFAULT_SORT_DIR,
-    limit: Any = None,
+    limit: Any = DEFAULT_LIMIT,
     as_of_date: date | None = None,
 ) -> OptionsChainRequest:
     """Validate every parameter BEFORE any network access and freeze the query.
 
     ``limit`` accepts non-negative integers; ``None``/``0`` both mean "all
-    filtered contracts". ``as_of_date`` defaults to one UTC freeze.
+    filtered contracts" (default: :data:`DEFAULT_LIMIT`). ``as_of_date``
+    defaults to one UTC freeze.
     """
     text = symbol if isinstance(symbol, str) else str(symbol or "")
     symbol_text = text.strip().upper()
@@ -354,32 +337,6 @@ def build_options_chain_request(
         sort_dir=sort_dir_value,
         limit=limit_value,
     )
-
-
-def normalize_batch_chain_params(params: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate the batch sub-query param object and drop unspecified values.
-
-    ``source`` is rejected in ANY form (even explicit null): the chain query
-    always uses the Schwab contract set with CV field enrichment. Legacy
-    window params and unknown fields get a migration error; ``None`` values
-    are treated as "unspecified" and removed so defaults apply.
-    """
-    if "source" in params:
-        raise ValueError(
-            "params.source is no longer supported: options.chain always uses the Schwab "
-            "contract set with optional CV field enrichment"
-        )
-    unknown = sorted(set(params) - BATCH_CHAIN_FIELDS)
-    if unknown:
-        hints = [f"{field}: {REMOVED_FIELD_HINTS[field]}" for field in unknown if field in REMOVED_FIELD_HINTS]
-        known = sorted(BATCH_CHAIN_FIELDS)
-        message = f"unknown or removed options.chain batch params: {unknown}; known params: {known}"
-        if hints:
-            message = (
-                f"unknown or removed options.chain batch params: {unknown} ({'; '.join(hints)}); known params: {known}"
-            )
-        raise ValueError(message)
-    return {key: value for key, value in params.items() if value is not None}
 
 
 # ---- Schwab record normalization ---------------------------------------------

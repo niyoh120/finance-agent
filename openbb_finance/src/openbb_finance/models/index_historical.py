@@ -5,15 +5,18 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
 from openbb_core.provider.standard_models.index_historical import (
     IndexHistoricalData,
     IndexHistoricalQueryParams,
 )
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field, field_validator
 
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.intraday import with_partial_bar_metadata
+from openbb_finance.models._routed import collector_from, resolve_registry
+from openbb_finance.models._transforms import tail
 from openbb_finance.router import route_index_price_sources
 from openbb_finance.sources.base import PriceQuery, infer_market
 from openbb_finance.sources.symbols import normalize_index_symbol
@@ -33,6 +36,9 @@ class FinanceIndexHistoricalQueryParams(IndexHistoricalQueryParams):
     """
 
     interval: str = Field(default="1d", description="Price interval, e.g. 1d, 1w, 1M, 1m, 5m, 15m, 30m, 60m.")
+    limit: int | None = Field(
+        default=None, ge=1, description="Keep only the newest N bars (applied locally after the source returns)."
+    )
 
     @field_validator("symbol", mode="before", check_fields=False)
     @classmethod
@@ -46,8 +52,11 @@ class FinanceIndexHistoricalQueryParams(IndexHistoricalQueryParams):
         return normalize_query_interval(v, market=infer_market(symbol))
 
 
+@command("index.price.historical", "指数历史 K 线（多源回退路由，支持分钟线）；limit 取最新 N 根")
 class FinanceIndexHistoricalFetcher(Fetcher[FinanceIndexHistoricalQueryParams, list[IndexHistoricalData]]):
     """Fetcher for routed index historical price data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceIndexHistoricalQueryParams:
@@ -60,7 +69,8 @@ class FinanceIndexHistoricalFetcher(Fetcher[FinanceIndexHistoricalQueryParams, l
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
+        registry = resolve_registry(kwargs)
+        collector = collector_from(kwargs)
         market = infer_market(query.symbol)
         price_query = PriceQuery(
             symbol=query.symbol,
@@ -76,16 +86,22 @@ class FinanceIndexHistoricalFetcher(Fetcher[FinanceIndexHistoricalQueryParams, l
                 continue
             try:
                 data = await source.fetch_price(price_query)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001
+                if collector is not None:
+                    collector.record_error(source.name, exc)
                 continue
             if not data:
+                if collector is not None:
+                    collector.record_empty(source.name)
                 continue
             if minute:
                 try:
                     validate_intraday_rows(data, symbol=query.symbol, interval=query.interval)
                 except ValueError as exc:
-                    logger.warning("Skipping %s minute result for %s: %s", source.name, query.symbol, exc)
+                    logger.warning("Skipping %s minute result category=%s", source.name, type(exc).__name__)
                     continue
+            if collector is not None:
+                collector.record_success(source.name)
             return data
         return []
 
@@ -94,13 +110,15 @@ class FinanceIndexHistoricalFetcher(Fetcher[FinanceIndexHistoricalQueryParams, l
         query: FinanceIndexHistoricalQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[IndexHistoricalData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
+    ) -> AnnotatedResult[list[IndexHistoricalData]]:
+        del kwargs
+        rows = tail(data, query.limit)
+        meta: dict[str, Any] = {"returned": len(rows), "filtered": len(data)}
+        if len(rows) < len(data):
+            meta["truncated"] = True
         # Raw date passthrough: the standard model validator keeps datetimes
         # (minute bars, with their source-side time-of-day) and dates (daily).
-        return [
+        records = [
             IndexHistoricalData(
                 symbol=row.get("symbol"),
                 date=row["date"],
@@ -110,5 +128,7 @@ class FinanceIndexHistoricalFetcher(Fetcher[FinanceIndexHistoricalQueryParams, l
                 close=float(row["close"]),
                 volume=row.get("volume"),
             )
-            for row in data
+            for row in rows
         ]
+        with_partial_bar_metadata(meta, query.symbol, records)
+        return AnnotatedResult(result=records, metadata=meta)

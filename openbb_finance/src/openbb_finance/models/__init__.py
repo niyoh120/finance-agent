@@ -1,13 +1,6 @@
-"""Model exports for openbb-finance."""
+"""Finance Fetchers registered as library commands.
 
-from .options_unusual import (
-    FinanceOptionsUnusualData,
-    FinanceOptionsUnusualFetcher,
-    FinanceOptionsUnusualQueryParams,
-)
-
-__all__ = [
-    "FinanceOptionsUnusualData",
-    "FinanceOptionsUnusualFetcher",
-    "FinanceOptionsUnusualQueryParams",
-]
+Each module defines one concrete ``Fetcher``; modules whose Fetcher carries
+``@command(...)`` are discovered automatically by ``openbb_finance.commands``
+(see ``pkgutil`` scan there). Modules prefixed with ``_`` are shared helpers.
+"""

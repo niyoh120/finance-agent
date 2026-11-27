@@ -124,7 +124,7 @@ async def test_available_indices_returns_supported_symbols():
         query,
         credentials=None,
     )
-    data = FinanceAvailableIndicesFetcher.transform_data(query, results)
+    data = FinanceAvailableIndicesFetcher.transform_data(query, results).result
 
     symbols = [item.symbol for item in data]
     assert "000001.XSHG" in symbols

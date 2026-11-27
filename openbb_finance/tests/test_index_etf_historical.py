@@ -11,7 +11,6 @@ from datetime import date, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from openbb_core.provider.utils.errors import EmptyDataError
 from openbb_finance.models._historical_query import validate_intraday_rows
 from openbb_finance.models.etf_historical import (
     FinanceEtfHistoricalFetcher,
@@ -302,18 +301,18 @@ def test_index_transform_keeps_minute_datetime_and_daily_date():
 
     result = FinanceIndexHistoricalFetcher.transform_data(query, rows)
 
-    assert result[0].date == minute_dt
-    assert isinstance(result[0].date, datetime)
+    assert result.result[0].date == minute_dt
+    assert isinstance(result.result[0].date, datetime)
 
     daily_rows = [{**rows[0], "date": date(2026, 9, 18)}]
     result = FinanceIndexHistoricalFetcher.transform_data(query, daily_rows)
-    assert result[0].date == date(2026, 9, 18)
+    assert result.result[0].date == date(2026, 9, 18)
 
 
-def test_index_transform_empty_raises_empty_data():
+def test_index_transform_empty_is_empty_success():
     query = FinanceIndexHistoricalFetcher.transform_query({"symbol": "SPX"})
-    with pytest.raises(EmptyDataError):
-        FinanceIndexHistoricalFetcher.transform_data(query, [])
+    result = FinanceIndexHistoricalFetcher.transform_data(query, [])
+    assert result.result == []
 
 
 def test_etf_transform_keeps_minute_datetime():
@@ -323,4 +322,4 @@ def test_etf_transform_keeps_minute_datetime():
 
     result = FinanceEtfHistoricalFetcher.transform_data(query, rows)
 
-    assert result[0].date == minute_dt
+    assert result.result[0].date == minute_dt

@@ -51,10 +51,11 @@ async def test_equity_historical_uses_routed_source():
         data,
     )
 
-    assert len(result) == 1
-    assert isinstance(result[0], FinanceEquityHistoricalData)
-    assert result[0].symbol == "600519.XSHG"
-    assert result[0].source == "tdx"
+    assert len(result.result) == 1
+    assert isinstance(result.result[0], FinanceEquityHistoricalData)
+    assert result.result[0].symbol == "600519.XSHG"
+    assert result.result[0].source == "tdx"
+    assert result.metadata == {"returned": 1, "filtered": 1}
 
 
 def test_equity_historical_preserves_intraday_datetime():
@@ -75,4 +76,4 @@ def test_equity_historical_preserves_intraday_datetime():
         ],
     )
 
-    assert result[0].date == moment
+    assert result.result[0].date == moment

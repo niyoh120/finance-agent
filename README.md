@@ -1,6 +1,6 @@
 # Finance Agent
 
-Python monorepo for finance data ingestion, shared database models, and the OpenBB provider.
+Python monorepo for finance data ingestion, shared database models, the `openbb_finance` data command library and its CLI.
 
 ## Services
 
@@ -10,8 +10,8 @@ Python monorepo for finance data ingestion, shared database models, and the Open
 | options-dashboard | `services/options-dashboard` | 内网 Streamlit 期权交易辅助面板（期权链、策略构建器、财报 IV Crush） |
 | migrate | `migrate/Dockerfile` | 运行 Alembic 数据库迁移 |
 | shared | `shared` | 共享数据库模型、连接和日志工具 |
-| openbb-finance | `openbb_finance` | OpenBB provider |
-| openbb-agent-cli | `openbb-agent-cli` | 面向 agent 的 JSON CLI |
+| openbb-finance | `openbb_finance` | 金融数据命令库（`api.list_commands` / `api.describe` / `api.fetch`） |
+| openbb-agent-cli | `openbb-agent-cli` | 库的薄封装，面向 agent 的 JSON CLI（命令由库自动生成） |
 
 ## 环境
 
@@ -78,19 +78,26 @@ mise run docker-build-push-all
 - `finance-migrate`
 - `finance-options-scraper`
 
-## OpenBB Finance Provider
+## openbb_finance 命令库
 
-`openbb_finance/` 是独立的 OpenBB provider 包，注册名为 `finance` 的 provider，并依赖 `finance-shared` 读取本地 PostgreSQL 缓存中的期权流数据。
+`openbb_finance/` 是金融数据命令库：每个带 `@command` 的 Fetcher 就是一个命令，`api.list_commands()` / `api.describe()` / `api.fetch()` 是唯一入口；`openbb-agent-cli` 的命令由库的元数据自动生成。国际宏观数据通过 `openbb-oecd` / `openbb-econdb` 的 provider Fetcher 获取。
 
-使用说明、数据源路由、环境变量和开发命令见 [`openbb_finance/README.md`](openbb_finance/README.md)。
+```python
+from openbb_finance import api
+
+result = api.fetch("equity.price.historical", symbol="600519.XSHG", limit=20)
+print(result.to_df().tail(), result.metadata)
+```
+
+使用说明、错误模型、数据源路由、环境变量和开发命令见 [`openbb_finance/README.md`](openbb_finance/README.md)，宏观数据见 [`openbb_finance/MACRO_DATA_USAGE.md`](openbb_finance/MACRO_DATA_USAGE.md)。
 
 ## 目录结构
 
 ```text
 ├── alembic/               # 数据库迁移
 ├── migrate/               # 迁移镜像
-├── openbb-agent-cli/      # JSON CLI
-├── openbb_finance/        # OpenBB provider
+├── openbb-agent-cli/      # JSON CLI（库的薄封装）
+├── openbb_finance/        # 金融数据命令库
 ├── services/
 │   ├── options-dashboard/ # 期权面板
 │   └── options-scraper/   # Discord 期权流抓取

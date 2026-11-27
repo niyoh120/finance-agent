@@ -1,55 +1,55 @@
-"""GDP nominal data with multi-source aggregation."""
+"""Nominal GDP: China via AKShare, international via the OECD provider Fetcher."""
 
 from __future__ import annotations
 
-from contextvars import ContextVar
 from datetime import date as dateType
-from typing import Any
+from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
-from openbb_core.provider.standard_models.gdp_nominal import (
-    GdpNominalData,
-    GdpNominalQueryParams,
-)
-from openbb_core.provider.utils.errors import EmptyDataError
+from openbb_core.provider.abstract.query_params import QueryParams
+from openbb_core.provider.standard_models.gdp_nominal import GdpNominalData
 from pydantic import Field
 
-from openbb_finance.registry import build_default_registry
-
-_GDP_NOMINAL_COUNTRY_CONTEXT: ContextVar[str | None] = ContextVar(
-    "finance_gdp_nominal_country",
-    default=None,
-)
-
-
-def set_gdp_nominal_country_context(country: str | None):
-    return _GDP_NOMINAL_COUNTRY_CONTEXT.set(country)
+from openbb_finance.collector import SourceCollector
+from openbb_finance.commands import command
+from openbb_finance.errors import QueryError
+from openbb_finance.executor import run_provider_fetcher
+from openbb_finance.models._routed import resolve_registry
+from openbb_finance.models.consumer_price_index import _filter_date_range, _to_date, is_china
 
 
-def reset_gdp_nominal_country_context(token: Any) -> None:
-    _GDP_NOMINAL_COUNTRY_CONTEXT.reset(token)
+class FinanceGdpNominalQueryParams(QueryParams):
+    """Nominal GDP query."""
 
-
-class FinanceGdpNominalQueryParams(GdpNominalQueryParams):
-    """Finance GDP nominal query."""
-
-    country: str | None = Field(default="china", description="The country to get data.")
+    country: str | None = Field(
+        default="china",
+        description="Country name. China (china/cn/中国) uses AKShare; other countries use OECD. "
+        "OECD accepts comma-separated countries and 'all'.",
+    )
+    frequency: Literal["quarter", "annual"] = Field(default="quarter", description="Frequency (OECD branch).")
+    units: Literal["level", "index", "capita"] = Field(default="level", description="OECD units; level/capita in USD.")
+    price_base: Literal["current_prices", "volume"] = Field(
+        default="current_prices", description="OECD price base; volume is chain-linked volume."
+    )
+    start_date: dateType | None = Field(default=None, description="Start date (YYYY-MM-DD).")
+    end_date: dateType | None = Field(default=None, description="End date (YYYY-MM-DD).")
 
 
 class FinanceGdpNominalData(GdpNominalData):
-    """Finance GDP nominal data."""
+    """Nominal GDP record."""
 
-    pass
+    source: str | None = Field(default=None, description="Data source: akshare or oecd.")
 
 
+@command("economy.gdp.nominal", "名义 GDP：中国走 AKShare，其他国家走 OECD provider；默认 china")
 class FinanceGdpNominalFetcher(Fetcher[FinanceGdpNominalQueryParams, list[FinanceGdpNominalData]]):
-    """Fetcher for GDP nominal data with multi-source support."""
+    """Fetcher for nominal GDP data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceGdpNominalQueryParams:
-        country = _GDP_NOMINAL_COUNTRY_CONTEXT.get()
-        if country is not None and "country" not in params:
-            params = {**params, "country": country}
         return FinanceGdpNominalQueryParams(**params)
 
     @staticmethod
@@ -57,102 +57,67 @@ class FinanceGdpNominalFetcher(Fetcher[FinanceGdpNominalQueryParams, list[Financ
         query: FinanceGdpNominalQueryParams,
         credentials: dict[str, str] | None,
         **kwargs: Any,
-    ) -> list[dict[str, Any]]:
-        del credentials
-        registry = kwargs.get("registry") or build_default_registry()
+    ) -> dict[str, Any]:
+        collector: SourceCollector | None = kwargs.get("collector")
+        if is_china(query.country):
+            registry = resolve_registry(kwargs)
+            akshare = registry.get("akshare")
+            # A disabled source is skipped before any request (nothing recorded).
+            if akshare is None or not getattr(akshare, "enabled", True) or not hasattr(akshare, "fetch_macro_gdp"):
+                return {"rows": [], "source": "akshare"}
+            try:
+                data = await akshare.fetch_macro_gdp()
+            except Exception as exc:  # noqa: BLE001
+                if collector is not None:
+                    collector.record_error("akshare", exc)
+                raise QueryError.from_exception(exc, source="akshare") from exc
+            if collector is not None:
+                (collector.record_empty if not data else collector.record_success)("akshare")
+            rows = [
+                {"date": row["date"], "country": "china", "value": row.get("value"), "source": "akshare"}
+                for row in data
+            ]
+            return {"rows": _filter_date_range(rows, query.start_date, query.end_date), "source": "akshare"}
 
-        # Determine if this is a China data request
-        country = (query.country or "").lower()
-        is_china = country in {"china", "cn", "中国", "chinese"}
+        from openbb_oecd.models.gdp_nominal import OECDGdpNominalFetcher
 
-        if is_china:
-            # Use AKShare for China data
-            akshare_source = registry.get("akshare")
-            if akshare_source and hasattr(akshare_source, "fetch_macro_gdp"):
-                data = await akshare_source.fetch_macro_gdp()
-                # Transform to match GDP nominal format
-                rows = [
-                    {
-                        "date": row["date"],
-                        "country": "china",
-                        "value": row.get("value"),
-                        "source": "akshare",
-                    }
-                    for row in data
-                ]
-                return _filter_date_range(rows, query.start_date, query.end_date)
-            return []
-
-        # For non-China data, try to use OpenBB built-in providers
-        try:
-            if "openbb_client" in kwargs:
-                openbb_client = kwargs["openbb_client"]
-            else:
-                from openbb import obb as openbb_client
-
-            result = openbb_client.economy.gdp.nominal(
-                start_date=query.start_date,
-                end_date=query.end_date,
-                country=query.country,
-                provider="oecd",  # Use OECD as default provider for international data
-            )
-            if result and hasattr(result, "results"):
-                return [
-                    {
-                        "date": item.date,
-                        "country": item.country,
-                        "value": item.value,
-                    }
-                    for item in result.results
-                ]
-        except Exception:
-            pass
-
-        return []
+        result = await run_provider_fetcher(
+            OECDGdpNominalFetcher,
+            {
+                "country": query.country,
+                "frequency": query.frequency,
+                "units": query.units,
+                "price_base": query.price_base,
+                "start_date": query.start_date,
+                "end_date": query.end_date,
+            },
+            credentials=dict(credentials) if credentials else {},
+            source="oecd",
+            collector=collector,
+        )
+        rows = [{**row, "source": "oecd"} for row in result.to_dicts()]
+        if collector is not None:
+            (collector.record_empty if not rows else collector.record_success)("oecd")
+        return {"rows": rows, "source": "oecd", "metadata": result.metadata}
 
     @staticmethod
     def transform_data(
         query: FinanceGdpNominalQueryParams,
-        data: list[dict[str, Any]],
+        data: dict[str, Any],
         **kwargs: Any,
-    ) -> list[FinanceGdpNominalData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [
+    ) -> AnnotatedResult[list[FinanceGdpNominalData]]:
+        del kwargs
+        rows = data.get("rows", []) if isinstance(data, dict) else []
+        records = [
             FinanceGdpNominalData(
                 date=_to_date(row["date"]),
                 country=row.get("country"),
                 value=row.get("value"),
+                source=row.get("source"),
             )
-            for row in data
+            for row in rows
         ]
-
-
-def _to_date(value: Any) -> dateType:
-    if isinstance(value, dateType):
-        return value
-    if isinstance(value, str):
-        try:
-            return dateType.fromisoformat(value[:10])
-        except ValueError:
-            if len(value) == 7:  # YYYY-MM
-                return dateType.fromisoformat(value + "-01")
-            elif len(value) == 8:  # YYYYMMDD
-                return dateType.fromisoformat(f"{value[:4]}-{value[4:6]}-{value[6:8]}")
-    return dateType.today()
-
-
-def _filter_date_range(
-    data: list[dict[str, Any]],
-    start_date: dateType | None,
-    end_date: dateType | None,
-) -> list[dict[str, Any]]:
-    if not start_date and not end_date:
-        return data
-    return [
-        row
-        for row in data
-        if (not start_date or _to_date(row["date"]) >= start_date)
-        and (not end_date or _to_date(row["date"]) <= end_date)
-    ]
+        meta: dict[str, Any] = {"returned": len(records), "filtered": len(records), "source": data.get("source")}
+        if data.get("metadata"):
+            meta["provider_metadata"] = data["metadata"]
+        return AnnotatedResult(result=records, metadata=meta)

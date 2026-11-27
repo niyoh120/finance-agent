@@ -102,19 +102,43 @@ async def test_live_options_chain_date_window():
         assert record["expiration"] <= today + timedelta(days=45)
 
 
+async def _listed_expiration(symbol: str, *, min_days: int, max_days: int) -> datetime.date:
+    """A real listed expiration of ``symbol`` between ``min_days`` and ``max_days`` days out.
+
+    ``from_date``/``to_date`` filter Schwab's chain by *expiration date*: a calendar window that
+    contains no listed expiration legitimately yields zero contracts, so a date-window probe must
+    start from the exchange's calendar rather than from ``today + N days``."""
+    import requests
+
+    base_url = os.environ.get("SCHWAB_API_BASE_URL") or "http://127.0.0.1:8010"
+    api_key = os.environ.get("SCHWAB_API_KEY") or None
+    headers = {"X-API-Key": api_key} if api_key else {}
+    response = requests.get(
+        f"{base_url}/api/v1/options/expirations", params={"symbol": symbol}, headers=headers, timeout=30
+    )
+    response.raise_for_status()
+    today = datetime.now(timezone.utc).date()
+    for item in response.json().get("expirationList", []):
+        expiration = item.get("expirationDate") if isinstance(item, dict) else item
+        expiration = datetime.strptime(str(expiration)[:10], "%Y-%m-%d").date()
+        if today + timedelta(days=min_days) <= expiration <= today + timedelta(days=max_days):
+            return expiration
+    pytest.fail(f"no listed {symbol} expiration between +{min_days} and +{max_days} days")
+
+
 async def test_live_options_chain_date_window_strike_coverage():
     """Probe whether strike_count=atm pushes down enough candidates for the
     CLI's local ATM selection on a liquid underlying.
 
     Compares the distinct-strike count of a strike_count=20 request against a
-    strike_count=60 reference on the same single-day window: if the narrow
-    request already serves >= 20 distinct strikes per covered expiration,
-    the raw pass-through covers the default CLI atm. Gaps are reported (not
-    raised) so the probe documents upstream coverage limits.
+    strike_count=60 reference on the same single-expiration window: if the narrow
+    request already serves >= 20 distinct strikes for that expiration, the raw
+    pass-through covers the default CLI atm. Gaps are reported (not raised) so
+    the probe documents upstream coverage limits.
     """
     source = _source()
-    today = datetime.now(timezone.utc).date()
-    window = (today + timedelta(days=20), today + timedelta(days=20))  # one listed expiration
+    expiration = await _listed_expiration("SPY", min_days=7, max_days=45)
+    window = (expiration, expiration)
 
     narrow = await source.fetch_options_chain("SPY", from_date=window[0], to_date=window[1], strike_count=20)
     reference = await source.fetch_options_chain("SPY", from_date=window[0], to_date=window[1], strike_count=60)
@@ -122,13 +146,17 @@ async def test_live_options_chain_date_window_strike_coverage():
     narrow_strikes = {r["strike"] for r in narrow["records"]}
     reference_strikes = {r["strike"] for r in reference["records"]}
     print(
-        f"strike coverage probe: narrow={len(narrow_strikes)} distinct strikes, "
+        f"strike coverage probe ({expiration}): narrow={len(narrow_strikes)} distinct strikes, "
         f"reference={len(reference_strikes)}, contract_count={narrow['contract_count']}"
     )
+    if not reference_strikes:
+        pytest.fail(
+            f"upstream returned no contracts for SPY on its listed expiration {expiration} even with strike_count=60"
+        )
     # Informational: the CLI keeps atm=20 as the product cap; upstream shortfall
     # means fewer candidates than requested and must be surfaced via live runs.
     if len(narrow_strikes) < 20:
         pytest.fail(
-            f"upstream strike_count=20 returned only {len(narrow_strikes)} distinct strikes; "
+            f"upstream strike_count=20 returned only {len(narrow_strikes)} distinct strikes on {expiration}; "
             "CLI atm selection may be candidate-starved"
         )

@@ -1,4 +1,4 @@
-"""Configuration for finance data sources."""
+"""Configuration for finance data sources (``openbb_finance.toml``)."""
 
 from __future__ import annotations
 
@@ -89,17 +89,6 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         with config_path.open("rb") as file:
             config = _deep_merge(config, tomllib.load(file))
     return _expand_env(config)
-
-
-def apply_runtime_environment(config: dict[str, Any] | None = None) -> None:
-    """Apply sensitive values needed by finance-shared from TOML config."""
-
-    data = config or load_config()
-    database = data.get("database", {})
-    if isinstance(database, dict):
-        url = database.get("url")
-        if isinstance(url, str) and url:
-            os.environ.setdefault("FA_DATABASE_URL", url)
 
 
 def get_source_config(name: str) -> SourceConfig:

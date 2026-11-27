@@ -13,7 +13,7 @@ from openbb_finance.models.equity_screener import (
     FinanceEquityScreenerQueryParams,
 )
 
-from openbb_finance import provider
+from openbb_finance import ParameterValidationError, api
 
 
 class FakeField:
@@ -108,7 +108,7 @@ def install_fake_tvscreener(monkeypatch):
 
 
 def test_equity_screener_query_params_defaults():
-    params = FinanceEquityScreenerQueryParams()
+    params = FinanceEquityScreenerQueryParams(filters='{"PRICE": {"min": 1}}')  # a predicate is mandatory
     assert params.market is None
     assert params.limit == 150
     assert params.price_min is None
@@ -177,9 +177,13 @@ def test_equity_screener_data_validation():
     assert data.change_percent == 2.5
 
 
-def test_screener_registered_in_provider():
-    assert "EquityScreener" in provider.fetcher_dict
-    assert provider.fetcher_dict["EquityScreener"] is FinanceEquityScreenerFetcher
+def test_screener_registered_as_command():
+    described = api.describe("equity.screener")
+    assert described["dynamic_schema"] is True
+    limit = next(p for p in described["params"] if p["name"] == "limit")
+    assert limit["default"] == 150
+    assert described["reference"]["kind"] == "tradingview_stock_fields"
+    assert "tvscreener_version" in described["reference"]
 
 
 def test_tradingview_applies_json_filter_for_common_field(monkeypatch):
@@ -251,26 +255,41 @@ async def test_equity_screener_fetcher_with_filters(monkeypatch):
     ]
 
     extract_data = AsyncMock(return_value=mock_data)
-    monkeypatch.setattr(provider.fetcher_dict["EquityScreener"], "extract_data", extract_data)
+    monkeypatch.setattr(FinanceEquityScreenerFetcher, "extract_data", extract_data)
 
-    result = await provider.fetcher_dict["EquityScreener"].fetch_data(
-        {"market": "america", "limit": 50, "change_percent_min": 3.0},
-        credentials=None,
-    )
+    result = await api.afetch("equity.screener", market="america", limit=50, change_percent_min=3.0)
 
-    assert len(result) == 2
-    assert all(isinstance(row, FinanceEquityScreenerData) for row in result)
-    assert result[0].symbol == "AAPL"
-    assert result[1].symbol == "MSFT"
+    assert len(result.records) == 2
+    assert all(isinstance(row, FinanceEquityScreenerData) for row in result.records)
+    assert result.records[0].symbol == "AAPL"
+    assert result.records[1].symbol == "MSFT"
     extract_data.assert_awaited_once()
 
 
-@pytest.mark.anyio
-async def test_equity_screener_rejects_invalid_filter_json():
-    query = FinanceEquityScreenerQueryParams(filters="x")
+def test_equity_screener_rejects_invalid_filter_json_before_any_request(monkeypatch):
+    called = AsyncMock()
+    monkeypatch.setattr("openbb_finance.sources.tradingview.fetch_equity_screener", called)
+    with pytest.raises(ParameterValidationError, match="Invalid filters JSON"):
+        api.fetch("equity.screener", filters="x")
+    called.assert_not_awaited()
 
-    with pytest.raises(ValueError, match="Invalid filters JSON"):
-        await FinanceEquityScreenerFetcher.aextract_data(query, credentials=None)
+
+def test_equity_screener_requires_a_predicate_before_any_request(monkeypatch):
+    called = AsyncMock()
+    monkeypatch.setattr("openbb_finance.sources.tradingview.fetch_equity_screener", called)
+    with pytest.raises(ParameterValidationError, match="equity.screener.fields"):
+        api.fetch("equity.screener", market="america", limit=50)
+    called.assert_not_awaited()
+
+
+def test_equity_screener_fields_list_is_coerced_to_json(monkeypatch):
+    async def fetch_equity_screener(**kwargs):
+        assert kwargs["fields"] == ["SYMBOL", "NAME"]
+        return [{"symbol": "AAPL"}]
+
+    monkeypatch.setattr("openbb_finance.sources.tradingview.fetch_equity_screener", fetch_equity_screener)
+    result = api.fetch("equity.screener", volume_min=1, fields=["SYMBOL", "NAME"])
+    assert result.records[0].symbol == "AAPL"
 
 
 @pytest.mark.anyio
@@ -292,11 +311,26 @@ async def test_equity_screener_splits_sector_string(monkeypatch):
     assert captured["sector"] == ["Technology", "Healthcare"]
 
 
-@pytest.mark.anyio
-async def test_tradingview_source_integration():
-    """Integration test for TradingView source (requires network)."""
-    pytest.skip("Integration test - requires network access to TradingView")
+def _network_available(host: str = "scanner.tradingview.com", port: int = 443, timeout: float = 5.0) -> bool:
+    """Whether the TradingView scanner endpoint accepts TCP connections (so a live run is possible)."""
+    import socket
 
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(not _network_available(), reason="no network route to scanner.tradingview.com")
+async def test_tradingview_source_integration():
+    """Live integration test for the TradingView source: a real screen over the network.
+
+    Only the network is real — the call goes through the same ``fetch_equity_screener`` the
+    ``equity.screener`` command uses (tvscreener over HTTPS), so this verifies the installed
+    tvscreener version still speaks the scanner's protocol and the field names we send still exist.
+    """
     from openbb_finance.sources.tradingview import fetch_equity_screener
 
     result = await fetch_equity_screener(
@@ -307,5 +341,7 @@ async def test_tradingview_source_integration():
 
     assert isinstance(result, list)
     assert len(result) <= 5
-    if result:
-        assert "symbol" in result[0]
+    assert result, "expected at least one US symbol with a >= 5% move on a trading day"
+    first = result[0]
+    assert "symbol" in first and first["symbol"]
+    assert first.get("change_percent") is None or first["change_percent"] >= 5.0

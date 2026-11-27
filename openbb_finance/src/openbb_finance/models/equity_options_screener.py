@@ -8,19 +8,21 @@ hatch that passes CV-native {field, op, value} dicts straight through.
 CV supports the operators: eq, ne, gt, gte, lt, lte, and the cross-field
 variants eq_field/ne_field/gt_field/gte_field/lt_field/lte_field. The
 predefined params below cover the common cases; anything else goes through
-extra_filters.
+extra_filters. Server-reported ``row_count``/``truncated`` ride in metadata.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.data import Data
 from openbb_core.provider.abstract.fetcher import Fetcher
-from openbb_core.provider.utils.errors import EmptyDataError
+from openbb_core.provider.abstract.query_params import QueryParams
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
+from openbb_finance.collector import SourceCollector
+from openbb_finance.commands import command
 from openbb_finance.sources import convexvalue as cv
 
 # Default output columns cover the fields a screening caller typically wants.
@@ -43,7 +45,7 @@ DEFAULT_COLUMNS: tuple[str, ...] = (
 )
 
 
-class FinanceOptionsScreenerQueryParams(ConvexValueQueryParams):
+class FinanceOptionsScreenerQueryParams(QueryParams):
     """Options screener query.
 
     Predefined predicates are translated into CV filter objects and AND-merged
@@ -51,7 +53,7 @@ class FinanceOptionsScreenerQueryParams(ConvexValueQueryParams):
     """
 
     underlying_symbol: str | None = Field(default=None, description="Restrict to one underlying ticker (e.g. SPY).")
-    option_type: str | None = Field(default=None, description="'call' or 'put'.")
+    option_type: Literal["call", "put"] | None = Field(default=None, description="'call' or 'put'.")
     min_open_interest: float | None = Field(default=None)
     max_open_interest: float | None = Field(default=None)
     min_volume: float | None = Field(default=None, description="Min day volume.")
@@ -60,9 +62,9 @@ class FinanceOptionsScreenerQueryParams(ConvexValueQueryParams):
     delta_min: float | None = Field(default=None)
     delta_max: float | None = Field(default=None)
     expiration_date: str | None = Field(default=None, description="YYYY-MM-DD expiration filter.")
-    sort_by: str | None = Field(default="open_interest", description="CV field name to sort by.")
-    sort_dir: str = Field(default="desc", description="'asc' or 'desc'.")
-    limit: int = Field(default=50, ge=1, le=1000)
+    sort_by: str = Field(default="open_interest", description="CV field name to sort by (server-side).")
+    sort_dir: Literal["asc", "desc"] = Field(default="desc", description="'asc' or 'desc' (server-side).")
+    limit: int = Field(default=50, ge=1, le=1000, description="Server-side row cap for the screen request.")
     columns: list[str] | None = Field(default=None, description="CV fields to return. Defaults to DEFAULT_COLUMNS.")
     extra_filters: list[dict[str, Any]] | None = Field(
         default=None,
@@ -97,8 +99,11 @@ class FinanceOptionsScreenerData(Data):
     model_config = {"extra": "allow"}
 
 
+@command("derivatives.options.screener", "期权跨标的筛选（ConvexValue /screen），服务端过滤排序", dynamic_schema=True)
 class FinanceOptionsScreenerFetcher(Fetcher[FinanceOptionsScreenerQueryParams, list[FinanceOptionsScreenerData]]):
     """Fetcher for ConvexValue options screens."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceOptionsScreenerQueryParams:
@@ -110,28 +115,52 @@ class FinanceOptionsScreenerFetcher(Fetcher[FinanceOptionsScreenerQueryParams, l
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del credentials, kwargs
+        del credentials
+        collector: SourceCollector | None = kwargs.get("collector")
         filters = _build_filters(query)
         sort = [{"field": query.sort_by, "direction": query.sort_dir}] if query.sort_by else None
-        return await cv.fetch_screen(
-            columns=query.columns or list(DEFAULT_COLUMNS),
-            filters=filters,
-            sort=sort,
-            limit=query.limit,
-        )
+        try:
+            raw = await cv.fetch_screen(
+                columns=query.columns or list(DEFAULT_COLUMNS),
+                filters=filters,
+                sort=sort,
+                limit=query.limit,
+            )
+        except Exception as exc:
+            if collector is not None:
+                collector.record_error("convexvalue", exc)
+            raise
+        if collector is not None:
+            (collector.record_empty if not raw.get("rows") else collector.record_success)("convexvalue")
+        return raw
 
     @staticmethod
     def transform_data(
         query: FinanceOptionsScreenerQueryParams,
         data: dict[str, Any],
         **kwargs: Any,
-    ) -> list[FinanceOptionsScreenerData]:
-        del query, kwargs
+    ) -> AnnotatedResult[list[FinanceOptionsScreenerData]]:
+        del kwargs
         columns = data.get("columns", [])
         rows = data.get("rows", [])
-        if not rows:
-            raise EmptyDataError()
-        return [FinanceOptionsScreenerData.model_validate(dict(zip(columns, row, strict=False))) for row in rows]
+        if not isinstance(columns, list) or not all(isinstance(column, str) for column in columns):
+            raise cv.ConvexValueError("ConvexValue screen returned malformed columns")
+        # Every row must be a sequence with exactly one value per column: a shorter/longer
+        # row or a bare string (which would be zipped character-by-character) is a malformed response.
+        for row in rows:
+            if isinstance(row, (str, bytes)) or not isinstance(row, (list, tuple)) or len(row) != len(columns):
+                raise cv.ConvexValueError(
+                    f"ConvexValue screen returned a malformed row (expected {len(columns)} values)"
+                )
+        records = [FinanceOptionsScreenerData.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
+        meta = {
+            "returned": len(records),
+            "row_count": int(data.get("row_count", len(rows))),
+            "truncated": bool(data.get("truncated", False)),
+            "sort_by": query.sort_by,
+            "sort_dir": query.sort_dir,
+        }
+        return AnnotatedResult(result=records, metadata=meta)
 
 
 def _build_filters(query: FinanceOptionsScreenerQueryParams) -> list[dict[str, Any]]:

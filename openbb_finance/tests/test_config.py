@@ -1,6 +1,4 @@
-import os
-
-from openbb_finance.config import apply_runtime_environment, get_source_config, load_config
+from openbb_finance.config import get_source_config, load_config
 
 
 def test_load_config_merges_toml_and_expands_env(tmp_path, monkeypatch):
@@ -133,20 +131,3 @@ def test_get_source_config_tdx_reads_base_url_and_key_from_env(tmp_path, monkeyp
     assert config.enabled is True
     assert config.base_url == "http://127.0.0.1:8011"
     assert config.api_key == "tdx-secret"
-
-
-def test_apply_runtime_environment_sets_database_url(tmp_path, monkeypatch):
-    monkeypatch.delenv("FA_DATABASE_URL", raising=False)
-    monkeypatch.setenv("TEST_DB_URL", "sqlite+aiosqlite:///openbb-finance-test.db")
-    config_file = tmp_path / "openbb_finance.toml"
-    config_file.write_text(
-        """
-[database]
-url = "${TEST_DB_URL}"
-""",
-        encoding="utf-8",
-    )
-
-    apply_runtime_environment(load_config(config_file))
-
-    assert os.environ["FA_DATABASE_URL"] == "sqlite+aiosqlite:///openbb-finance-test.db"

@@ -1,7 +1,4 @@
-[database]
-# Used by finance-shared when reading cached options flow from PostgreSQL.
 # Sensitive values can be injected from environment variables with ${NAME}.
-url = "${FA_DATABASE_URL}"
 
 [sources.baostock]
 enabled = true

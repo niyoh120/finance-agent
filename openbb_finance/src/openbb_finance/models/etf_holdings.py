@@ -1,27 +1,52 @@
-"""ETF holdings from ConvexValue /fmp/stable/etf/holdings."""
+"""ETF holdings from ConvexValue /fmp/stable/etf/holdings.
+
+The server returns the full holding list and ignores ``limit`` upstream, so
+this Fetcher never sends a limit. Locally:
+
+- ``limit`` alone keeps the first N rows in upstream (FMP) order;
+- ``sort_by`` (+ ``limit``) sorts the full list first, then truncates.
+"""
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.etf_holdings import (
     EtfHoldingsData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import fetch_fmp_collected
+from openbb_finance.models._list_query import SORT_DIR_DESCRIPTION
+from openbb_finance.models._transforms import head, sort_records, truncate_metadata
 
 
-class FinanceEtfHoldingsQueryParams(ConvexValueQueryParams):
+class FinanceEtfHoldingsQueryParams(QueryParams):
     """ETF holdings query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
-    limit: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Max holdings to return after sorting. None returns the full list. "
+            "The limit is never sent upstream (the server ignores it)."
+        ),
+    )
+    sort_by: Literal["weight_percentage", "market_value", "shares_number"] | None = Field(
+        default=None,
+        description=(
+            "Field to sort by locally (applied to the full list before limit). "
+            "None (default): limit keeps the first N rows in upstream order."
+        ),
+    )
+    sort_dir: Literal["asc", "desc"] = Field(default="desc", description=SORT_DIR_DESCRIPTION)
 
 
 class FinanceEtfHoldingsData(EtfHoldingsData):
@@ -40,8 +65,11 @@ class FinanceEtfHoldingsData(EtfHoldingsData):
     }
 
 
+@command("etf.holdings", "ETF 持仓明细（ConvexValue/FMP）；limit 本地截断，sort_by 先全量排序")
 class FinanceEtfHoldingsFetcher(Fetcher[FinanceEtfHoldingsQueryParams, list[FinanceEtfHoldingsData]]):
     """Fetcher for ConvexValue/FMP ETF holdings."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceEtfHoldingsQueryParams:
@@ -53,20 +81,23 @@ class FinanceEtfHoldingsFetcher(Fetcher[FinanceEtfHoldingsQueryParams, list[Fina
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
-        return await cv.fetch_fmp(
-            "etf/holdings",
-            symbol=query.symbol,
-            limit=query.limit,
-        )
+        del credentials
+        # The server ignores limit; request everything and truncate locally.
+        return await fetch_fmp_collected("etf/holdings", kwargs.get("collector"), symbol=query.symbol)
 
     @staticmethod
     def transform_data(
         query: FinanceEtfHoldingsQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceEtfHoldingsData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceEtfHoldingsData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceEtfHoldingsData]]:
+        del kwargs
+        # Validate first so field aliases (e.g. ``weightPercentage``) resolve before sorting.
+        records = [FinanceEtfHoldingsData.model_validate(row) for row in data]
+        ordered = sort_records(records, sort_by=query.sort_by, sort_dir=query.sort_dir)
+        limited = head(ordered, query.limit)
+        meta = truncate_metadata(ordered, limited)
+        if query.sort_by:
+            meta["sort_by"] = query.sort_by
+            meta["sort_dir"] = query.sort_dir
+        return AnnotatedResult(result=limited, metadata=meta)

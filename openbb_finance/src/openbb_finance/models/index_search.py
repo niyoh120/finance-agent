@@ -9,10 +9,10 @@ from openbb_core.provider.standard_models.index_search import (
     IndexSearchData,
     IndexSearchQueryParams,
 )
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.models._routed import SINGLE, collector_from, first_source_with_data, resolve_registry
 
 
 class FinanceIndexSearchData(IndexSearchData):
@@ -21,8 +21,11 @@ class FinanceIndexSearchData(IndexSearchData):
     source: str | None = Field(default=None, description="Selected data source.")
 
 
+@command("index.search", "指数搜索（单源：eastmoney）")
 class FinanceIndexSearchFetcher(Fetcher[IndexSearchQueryParams, list[FinanceIndexSearchData]]):
     """Fetcher for index search data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> IndexSearchQueryParams:
@@ -35,17 +38,15 @@ class FinanceIndexSearchFetcher(Fetcher[IndexSearchQueryParams, list[FinanceInde
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
-        for source in registry.ordered_by_names(["eastmoney"]):
-            if not hasattr(source, "fetch_index_search"):
-                continue
-            try:
-                results = await source.fetch_index_search(query.query, query.is_symbol)
-                if results:
-                    return results
-            except Exception:
-                continue
-        return []
+        registry = resolve_registry(kwargs)
+        return await first_source_with_data(
+            registry.ordered_by_names(["eastmoney"]),
+            "fetch_index_search",
+            query.query,
+            is_symbol=query.is_symbol,
+            collector=collector_from(kwargs),
+            mode=SINGLE,
+        )
 
     @staticmethod
     def transform_data(
@@ -54,6 +55,4 @@ class FinanceIndexSearchFetcher(Fetcher[IndexSearchQueryParams, list[FinanceInde
         **kwargs: Any,
     ) -> list[FinanceIndexSearchData]:
         del query, kwargs
-        if not data:
-            raise EmptyDataError()
         return [FinanceIndexSearchData.model_validate(item) for item in data]

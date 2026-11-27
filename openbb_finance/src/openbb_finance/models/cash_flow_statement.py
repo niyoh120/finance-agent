@@ -1,24 +1,20 @@
-"""Cash flow statement from ConvexValue /fmp/stable/cash-flow-statement.
-
-All 47 FMP fields retained; aliases map camelCase to snake_case.
-"""
-
 from __future__ import annotations
 
 from datetime import date as dateType
 from datetime import datetime
 from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.cash_flow import (
     CashFlowStatementData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
 
 _ALIAS: dict[str, str] = {
     "period_ending": "date",
@@ -30,12 +26,23 @@ _ALIAS: dict[str, str] = {
 }
 
 
-class FinanceCashFlowQueryParams(ConvexValueQueryParams):
+class FinanceCashFlowQueryParams(QueryParams):
     """Cash flow statement query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter", "ttm"] = Field(default="annual")
-    limit: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description="Max records to return. None sends no limit upstream and does not truncate locally.",
+    )
+    sort_by: Literal["period_ending", "fiscal_year", "filing_date"] = Field(
+        default="period_ending", description="Field to sort by locally (applied before limit)."
+    )
+    sort_dir: Literal["asc", "desc"] = Field(
+        default="desc",
+        description="Sort direction for sort_by (applied locally, before limit). None values always sort last.",
+    )
 
 
 class FinanceCashFlowData(CashFlowStatementData):
@@ -89,8 +96,11 @@ class FinanceCashFlowData(CashFlowStatementData):
     stock_based_compensation: int | None = Field(default=None)
 
 
+@command("stocks.fundamental.cash", "现金流量表（ConvexValue/FMP），按 period_ending 降序")
 class FinanceCashFlowFetcher(Fetcher[FinanceCashFlowQueryParams, list[FinanceCashFlowData]]):
     """Fetcher for ConvexValue/FMP cash flow statements."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceCashFlowQueryParams:
@@ -102,15 +112,16 @@ class FinanceCashFlowFetcher(Fetcher[FinanceCashFlowQueryParams, list[FinanceCas
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
+        del credentials
         # FMP exposes TTM via a dedicated endpoint; routing period=ttm to the
-        # regular endpoint returns the latest annual report, not real TTM.
+        # normal endpoint returns the same data as quarter.
         endpoint = "cash-flow-statement-ttm" if query.period == "ttm" else "cash-flow-statement"
-        return await cv.fetch_fmp(
+        return await fetch_fmp_collected(
             endpoint,
+            kwargs.get("collector"),
             symbol=query.symbol,
             period=None if query.period == "ttm" else query.period,
-            limit=query.limit if query.limit is not None else 5,
+            limit=query.limit,
         )
 
     @staticmethod
@@ -118,8 +129,12 @@ class FinanceCashFlowFetcher(Fetcher[FinanceCashFlowQueryParams, list[FinanceCas
         query: FinanceCashFlowQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceCashFlowData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceCashFlowData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceCashFlowData]]:
+        del kwargs
+        return finalize_list(
+            data,
+            FinanceCashFlowData,
+            sort_by=query.sort_by,
+            sort_dir=query.sort_dir,
+            limit=query.limit,
+        )

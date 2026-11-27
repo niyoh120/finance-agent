@@ -82,6 +82,25 @@ def _stock_fields(field_names: list[str]) -> list[Any]:
     return resolved
 
 
+def stock_fields_catalog(search: str | None = None) -> list[tuple[str, str]]:
+    """Return ``(name, label)`` for every StockField, or those matching *search*.
+
+    Search is tvscreener's own fuzzy match on name and label. The full
+    enumeration is deterministic (enum declaration order).
+    """
+    from tvscreener import StockField
+
+    fields = StockField.search(search) if search is not None else list(StockField)
+    return [(field.name, field.label) for field in fields]
+
+
+def tvscreener_version() -> str:
+    """Installed tvscreener distribution version (the field catalogue's provenance)."""
+    from importlib.metadata import version
+
+    return version("tvscreener")
+
+
 def _apply_filter(
     screener: Any,
     field_name: str,

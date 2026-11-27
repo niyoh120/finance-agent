@@ -1,24 +1,20 @@
-"""Balance sheet statement from ConvexValue /fmp/stable/balance-sheet-statement.
-
-All 61 FMP fields retained; aliases map camelCase to snake_case.
-"""
-
 from __future__ import annotations
 
 from datetime import date as dateType
 from datetime import datetime
 from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.balance_sheet import (
     BalanceSheetData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
 
 # FMP camelCase -> snake_case. Special cases (period_ending etc.) follow the
 # openbb standard model field names; the rest are mechanical conversions.
@@ -32,12 +28,23 @@ _ALIAS: dict[str, str] = {
 }
 
 
-class FinanceBalanceSheetQueryParams(ConvexValueQueryParams):
+class FinanceBalanceSheetQueryParams(QueryParams):
     """Balance sheet query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter", "ttm"] = Field(default="annual")
-    limit: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description="Max records to return. None sends no limit upstream and does not truncate locally.",
+    )
+    sort_by: Literal["period_ending", "fiscal_year", "filing_date"] = Field(
+        default="period_ending", description="Field to sort by locally (applied before limit)."
+    )
+    sort_dir: Literal["asc", "desc"] = Field(
+        default="desc",
+        description="Sort direction for sort_by (applied locally, before limit). None values always sort last.",
+    )
 
 
 class FinanceBalanceSheetData(BalanceSheetData):
@@ -105,8 +112,11 @@ class FinanceBalanceSheetData(BalanceSheetData):
     treasury_stock: int | None = Field(default=None)
 
 
+@command("stocks.fundamental.balance", "资产负债表（ConvexValue/FMP），按 period_ending 降序")
 class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[FinanceBalanceSheetData]]):
     """Fetcher for ConvexValue/FMP balance sheets."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceBalanceSheetQueryParams:
@@ -118,13 +128,14 @@ class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[Fi
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
+        del credentials
         endpoint = "balance-sheet-statement-ttm" if query.period == "ttm" else "balance-sheet-statement"
-        return await cv.fetch_fmp(
+        return await fetch_fmp_collected(
             endpoint,
+            kwargs.get("collector"),
             symbol=query.symbol,
             period=None if query.period == "ttm" else query.period,
-            limit=query.limit if query.limit is not None else 5,
+            limit=query.limit,
         )
 
     @staticmethod
@@ -132,8 +143,12 @@ class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[Fi
         query: FinanceBalanceSheetQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceBalanceSheetData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceBalanceSheetData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceBalanceSheetData]]:
+        del kwargs
+        return finalize_list(
+            data,
+            FinanceBalanceSheetData,
+            sort_by=query.sort_by,
+            sort_dir=query.sort_dir,
+            limit=query.limit,
+        )

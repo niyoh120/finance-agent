@@ -46,6 +46,24 @@ class SourceError(RuntimeError):
     """Raised when a data source cannot fulfill a request."""
 
 
+class EmptyResponseError(SourceError):
+    """The request succeeded but the upstream answered with no payload for the requested item.
+
+    A subtype of :class:`SourceError` so existing callers keep treating it as
+    a source failure; routed Fetchers with a collector record it as a valid
+    empty response instead of a failed request.
+    """
+
+
+class SourceSkippedError(SourceError):
+    """The source cannot attempt the request at all (e.g. no API key configured).
+
+    A subtype of :class:`SourceError` so existing callers keep treating it as
+    a source failure; routed Fetchers do **not** record it on the collector
+    because no request was made (plan: "请求前被跳过（不记录）").
+    """
+
+
 def infer_market(symbol: str) -> Market:
     from openbb_finance.sources.symbols import infer_market_from_symbol
 

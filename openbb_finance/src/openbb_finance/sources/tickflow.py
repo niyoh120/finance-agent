@@ -8,7 +8,15 @@ from typing import Any
 import httpx
 
 from openbb_finance.config import SourceConfig
-from openbb_finance.sources.base import DataType, Market, PriceQuery, SourceError, normalize_interval
+from openbb_finance.sources.base import (
+    DataType,
+    EmptyResponseError,
+    Market,
+    PriceQuery,
+    SourceError,
+    SourceSkippedError,
+    normalize_interval,
+)
 from openbb_finance.sources.symbols import is_cn_symbol, split_symbol, to_openbb_symbol
 
 TICKFLOW_INDEX_METADATA: list[dict[str, str]] = [
@@ -56,15 +64,17 @@ class TickflowSource:
 
     async def fetch_quote(self, symbol: str) -> dict[str, Any]:
         if not self.api_key:
-            raise SourceError("TickFlow API key is required")
+            raise SourceSkippedError("TickFlow API key is required")
         items = await self._fetch_quotes([_to_tickflow_symbol(symbol)])
         if not items:
-            raise SourceError(f"TickFlow quote returned no data for {symbol}")
+            # Valid empty quote response (no snapshot for this symbol), not a
+            # failed request; routed Fetchers map it to an "empty" outcome.
+            raise EmptyResponseError(f"TickFlow quote returned no data for {symbol}")
         return _normalize_quote(items[0], symbol)
 
     async def fetch_equity_search(self, query: str, is_symbol: bool | None = None) -> list[dict[str, Any]]:
         if not self.api_key:
-            raise SourceError("TickFlow API key is required")
+            raise SourceSkippedError("TickFlow API key is required")
         instruments = await self._search_instruments(query, is_symbol=is_symbol)
         return [_normalize_equity_search(item) for item in instruments if _is_equity_instrument(item)]
 
@@ -74,7 +84,7 @@ class TickflowSource:
         symbols: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not self.api_key:
-            raise SourceError("TickFlow API key is required")
+            raise SourceSkippedError("TickFlow API key is required")
         metadata = _default_index_metadata(region)
         requested = symbols or [item["symbol"] for item in metadata]
         tickflow_symbols = [
@@ -91,7 +101,7 @@ class TickflowSource:
 
     async def fetch_available_indices(self) -> list[dict[str, Any]]:
         if not self.api_key:
-            raise SourceError("TickFlow API key is required")
+            raise SourceSkippedError("TickFlow API key is required")
         universes = await self._fetch_universes()
         index_universe_ids = [
             str(item["id"])
@@ -192,7 +202,7 @@ class TickflowSource:
 
     async def fetch_price(self, query: PriceQuery) -> list[dict[str, Any]]:
         if not self.api_key:
-            raise SourceError("TickFlow API key is required")
+            raise SourceSkippedError("TickFlow API key is required")
         params = {
             "symbol": _to_tickflow_symbol(query.symbol),
             "period": normalize_interval(query.interval),

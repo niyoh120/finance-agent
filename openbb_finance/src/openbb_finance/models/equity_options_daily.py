@@ -1,4 +1,9 @@
-"""Single-day option contract OHLCV from ConvexValue /mas/open-close."""
+"""Single-day option contract OHLCV from ConvexValue /mas/open-close.
+
+The underlying CV endpoint takes one trading day. ``date`` wins; otherwise
+``start_date`` / ``end_date`` are used. At least one of the three must be set —
+the requirement is enforced by the QueryParams validator, before any request.
+"""
 
 from __future__ import annotations
 
@@ -7,32 +12,40 @@ from datetime import datetime
 from typing import Any
 
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.equity_historical import (
     EquityHistoricalData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
-from pydantic import Field
+from pydantic import Field, model_validator
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
+from openbb_finance.collector import SourceCollector
+from openbb_finance.commands import command
 from openbb_finance.sources import convexvalue as cv
 
 
-class FinanceOptionDailyQueryParams(ConvexValueQueryParams):
+class FinanceOptionDailyQueryParams(QueryParams):
     """Option contract single-day OHLCV query.
 
-    symbol is the OCC-style option ticker; start_date/end_date are ignored —
-    the underlying CV endpoint takes one trading day. We read `date` from
-    start_date if provided, otherwise fall back to end_date.
+    symbol is the OCC-style option ticker. Provide ``date`` (preferred) or
+    ``start_date``/``end_date``; one of the three is required.
     """
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
-    start_date: str | None = Field(default=None)
-    end_date: str | None = Field(default=None)
     date: str | None = Field(
         default=None,
-        description="Trading day YYYY-MM-DD. Defaults to start_date or end_date.",
+        description="Trading day YYYY-MM-DD. Defaults to start_date or end_date when omitted.",
     )
+    start_date: str | None = Field(default=None, description="Alternative to date: read as the trading day.")
+    end_date: str | None = Field(default=None, description="Alternative to date: read as the trading day.")
+
+    @model_validator(mode="after")
+    def _resolve_date(self) -> FinanceOptionDailyQueryParams:
+        if not self.date:
+            self.date = self.start_date or self.end_date
+        if not self.date:
+            raise ValueError("one of date, start_date, or end_date is required for option daily data")
+        return self
 
 
 class FinanceOptionDailyData(EquityHistoricalData):
@@ -43,23 +56,24 @@ class FinanceOptionDailyData(EquityHistoricalData):
     after_hours: float | None = Field(default=None, description="After-hours price.")
 
 
+@command(
+    "derivatives.options.daily", "期权合约单日 OHLCV（ConvexValue /mas/open-close），date/start_date/end_date 至少一个"
+)
 class FinanceOptionDailyFetcher(Fetcher[FinanceOptionDailyQueryParams, list[FinanceOptionDailyData]]):
     """Fetcher for ConvexValue option single-day open/close."""
 
+    require_credentials = False
+
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceOptionDailyQueryParams:
-        merged: dict[str, Any] = dict(params)
-        for key in ("date", "start_date", "end_date"):
-            value = merged.get(key)
-            # ConvexValueQueryParams strips Query() markers via before-validator,
-            # but transform_query may run before that; drop them here too.
-            if type(value).__name__ == "Query":
-                merged.pop(key)
+        merged: dict[str, Any] = {}
+        for key, value in dict(params).items():
+            if value is None:
                 continue
-            if value is not None:
+            if key in ("date", "start_date", "end_date"):
                 merged[key] = _iso(value)
-        if not merged.get("date"):
-            merged["date"] = merged.get("start_date") or merged.get("end_date")
+            else:
+                merged[key] = value
         return FinanceOptionDailyQueryParams(**merged)
 
     @staticmethod
@@ -68,10 +82,19 @@ class FinanceOptionDailyFetcher(Fetcher[FinanceOptionDailyQueryParams, list[Fina
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> dict[str, Any] | None:
-        del credentials, kwargs
+        del credentials
+        collector: SourceCollector | None = kwargs.get("collector")
         if not query.date:
             raise ValueError("date, start_date, or end_date is required for option daily data")
-        return await cv.fetch_option_open_close(query.symbol, query.date)
+        try:
+            data = await cv.fetch_option_open_close(query.symbol, query.date)
+        except Exception as exc:
+            if collector is not None:
+                collector.record_error("convexvalue", exc)
+            raise
+        if collector is not None:
+            (collector.record_empty if not data else collector.record_success)("convexvalue")
+        return data
 
     @staticmethod
     def transform_data(
@@ -81,7 +104,7 @@ class FinanceOptionDailyFetcher(Fetcher[FinanceOptionDailyQueryParams, list[Fina
     ) -> list[FinanceOptionDailyData]:
         del query, kwargs
         if not data:
-            raise EmptyDataError()
+            return []
         return [
             FinanceOptionDailyData(
                 symbol=data.get("symbol"),

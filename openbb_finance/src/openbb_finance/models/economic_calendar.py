@@ -10,14 +10,17 @@ from openbb_core.provider.standard_models.economic_calendar import (
     EconomicCalendarData,
     EconomicCalendarQueryParams,
 )
-from openbb_core.provider.utils.errors import EmptyDataError
 
 from openbb_finance.aggregator import aggregate_records
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.models._routed import collector_from, resolve_registry
 
 
+@command("economy.calendar", "经济日历事件（多源聚合）")
 class FinanceEconomicCalendarFetcher(Fetcher[EconomicCalendarQueryParams, list[EconomicCalendarData]]):
     """Fetcher for multi-source merged economic calendar data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> EconomicCalendarQueryParams:
@@ -30,17 +33,23 @@ class FinanceEconomicCalendarFetcher(Fetcher[EconomicCalendarQueryParams, list[E
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
-        sources = registry.ordered_by_names(["futunn", "akshare", "openbb"])
+        registry = resolve_registry(kwargs)
+        collector = collector_from(kwargs)
+        sources = [
+            s
+            for s in registry.ordered_by_names(["futunn", "akshare", "openbb"])
+            if hasattr(s, "fetch_economic_calendar")
+        ]
         start_date = query.start_date or dateType.today()
         end_date = query.end_date or start_date
 
         async def fetch(source: Any) -> list[dict[str, Any]]:
-            if hasattr(source, "fetch_economic_calendar"):
-                return await source.fetch_economic_calendar(start_date, end_date)
-            return []
+            records = await source.fetch_economic_calendar(start_date, end_date)
+            if collector is not None:
+                (collector.record_empty if not records else collector.record_success)(source.name)
+            return records
 
-        return await aggregate_records(sources, fetch, key_fields=("date", "country", "event"))
+        return await aggregate_records(sources, fetch, key_fields=("date", "country", "event"), collector=collector)
 
     @staticmethod
     def transform_data(
@@ -49,8 +58,6 @@ class FinanceEconomicCalendarFetcher(Fetcher[EconomicCalendarQueryParams, list[E
         **kwargs: Any,
     ) -> list[EconomicCalendarData]:
         del query, kwargs
-        if not data:
-            raise EmptyDataError()
         return [
             EconomicCalendarData(
                 date=_to_date(row["date"]),

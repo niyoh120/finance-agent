@@ -39,11 +39,16 @@ run = "uv run --package schwab-api python -m schwab_api.main"
 depends = ["install"]
 run = "uv run --no-sync pytest openbb_finance/tests openbb-agent-cli/tests -q"
 
+# 重新生成 CLI README 的生成区段与 skills 字段目录（内容来自 openbb_finance.api）。
+[tasks.openbb-finance-docs]
+depends = ["install"]
+run = "uv run --package openbb-finance python -m openbb_finance.docs"
+
 [tasks.openbb-finance-check]
 depends = ["openbb-finance-test"]
 run = [
-  "uvx ruff@0.15.4 check openbb_finance/src/openbb_finance openbb_finance/tests",
-  "uvx ruff@0.15.4 format --check openbb_finance/src/openbb_finance openbb_finance/tests",
+  "uvx ruff@0.15.4 check openbb_finance/src/openbb_finance openbb_finance/tests openbb-agent-cli/src/openbb_agent_cli openbb-agent-cli/tests",
+  "uvx ruff@0.15.4 format --check openbb_finance/src/openbb_finance openbb_finance/tests openbb-agent-cli/src/openbb_agent_cli openbb-agent-cli/tests",
 ]
 
 # tdx-api：保持独立 frozen 环境（独立依赖闭包，与服务端解耦部署/验证）。

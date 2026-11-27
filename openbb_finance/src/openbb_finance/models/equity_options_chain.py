@@ -1,4 +1,9 @@
-"""Equity options chain from ConvexValue /chains.
+"""Internal ConvexValue options chain extractor (/chains).
+
+Not a library command: the public ``derivatives.options.chain`` command lives in
+``derivatives_options_chain.py`` (Schwab contract set + CV field enrichment)
+and the dashboard consumes this Fetcher directly through ``transform_query`` +
+``aextract_data``.
 
 CV returns a nested structure per underlying:
     {"chain": [{"expiration": "2026-07-17",
@@ -23,11 +28,11 @@ from typing import Any
 
 from openbb_core.provider.abstract.data import Data
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
+from openbb_finance.collector import SourceCollector
 from openbb_finance.sources import convexvalue as cv
 
 # CV field name -> position in the params array. We control params via
@@ -35,7 +40,7 @@ from openbb_finance.sources import convexvalue as cv
 _FIELD_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(cv.CHAIN_FIELDS)}
 
 
-class FinanceOptionsChainQueryParams(ConvexValueQueryParams):
+class FinanceOptionsChainQueryParams(QueryParams):
     """Options chain query (symbol only)."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
@@ -93,6 +98,26 @@ class FinanceOptionsChainData(Data):
     fetched_at: datetime | None = Field(default=None)
 
 
+async def fetch_cv_chain_rows(symbol: str, collector: SourceCollector | None = None) -> dict[str, Any]:
+    """Request and flatten one CV chain: ``{'records': [...], 'contract_count': N}``.
+
+    Plain function shared by :class:`FinanceOptionsChainFetcher` (which validates the
+    rows in its ``transform_data``) and by the options-chain enrichment (which reads
+    the raw flattened rows), so both follow the same request, collector and
+    flattening path. ``contract_count`` is the server-reported total (pre-filtering).
+    Without a collector the plain return convention applies (``ConvexValueError`` propagates).
+    """
+    try:
+        raw = await cv.fetch_chains(symbol)
+    except Exception as exc:
+        if collector is not None:
+            collector.record_error("convexvalue", exc)
+        raise
+    if collector is not None:
+        (collector.record_empty if not raw.get("chain") else collector.record_success)("convexvalue")
+    return {"records": _flatten_chain(raw), "contract_count": raw.get("contract_count", 0)}
+
+
 class FinanceOptionsChainFetcher(Fetcher[FinanceOptionsChainQueryParams, list[FinanceOptionsChainData]]):
     """Fetcher for ConvexValue options chains."""
 
@@ -106,16 +131,14 @@ class FinanceOptionsChainFetcher(Fetcher[FinanceOptionsChainQueryParams, list[Fi
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Return {'records': [...], 'contract_count': N}.
+        """Return {'records': [...], 'contract_count': N} via :func:`fetch_cv_chain_rows`.
 
-        contract_count is the server-reported total (pre-filtering); records
-        are flattened per-contract dicts. Keeping both on one dict so callers
-        that want the total (e.g. the CLI _meta payload) can read it without a
-        second request.
+        When the caller passes ``collector`` (library path), the request outcome is
+        recorded there; the dashboard calls this without a collector and keeps the
+        plain return convention (``ConvexValueError`` propagates).
         """
-        del credentials, kwargs
-        raw = await cv.fetch_chains(query.symbol)
-        return {"records": _flatten_chain(raw), "contract_count": raw.get("contract_count", 0)}
+        del credentials
+        return await fetch_cv_chain_rows(query.symbol, kwargs.get("collector"))
 
     @staticmethod
     def transform_data(
@@ -125,8 +148,6 @@ class FinanceOptionsChainFetcher(Fetcher[FinanceOptionsChainQueryParams, list[Fi
     ) -> list[FinanceOptionsChainData]:
         del query, kwargs
         records = data.get("records", []) if isinstance(data, dict) else data
-        if not records:
-            raise EmptyDataError()
         return [FinanceOptionsChainData.model_validate(row) for row in records]
 
 

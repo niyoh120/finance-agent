@@ -1,11 +1,13 @@
-"""Schwab option chain flattening + SchwabSource.fetch_options_chain tests.
+"""Schwab option chain: flattening, SchwabSource.fetch_options_chain, and the
+``derivatives.options.chain`` command (Schwab contract set + CV enrichment).
 
 The fixture mirrors a real schwab-api response (AAPL, 2026-09, live capture):
 map keys "YYYY-MM-DD:N", strike keys as strings, contract objects with
 camelCase fields. Field conventions must match the CV chain model because the
-CLI aggregates both sources on (expiration, strike, option_type).
+command aggregates both sources on (expiration, strike, option_type).
 """
 
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -14,6 +16,8 @@ from openbb_finance.config import SourceConfig
 from openbb_finance.models.schwab_options_chain import flatten_schwab_chain
 from openbb_finance.sources.base import SourceError
 from openbb_finance.sources.schwab import SchwabSource
+
+from openbb_finance import ParameterValidationError, QueryError, api
 
 pytestmark = pytest.mark.anyio
 
@@ -166,7 +170,7 @@ def test_flatten_normalizes_negative_iv_sentinel_to_none():
     assert records[0]["implied_volatility"] is None
 
 
-# ---- chain execution (_options_chain_execute in openbb-agent-cli) --------------
+# ---- chain execution (derivatives.options.chain via api.fetch) -----------------
 
 
 def _near_exp(days: int = 3) -> date:
@@ -183,6 +187,7 @@ def _schwab_chain_rows() -> list[dict]:
             "expiration": exp,
             "strike": 500.0,
             "option_type": "call",
+            "contract_symbol": "SPY_CALL_500",
             "bid": 5.0,
             "ask": 5.3,
             "delta": 0.6,
@@ -196,6 +201,7 @@ def _schwab_chain_rows() -> list[dict]:
             "expiration": exp,
             "strike": 505.0,
             "option_type": "call",
+            "contract_symbol": "SPY_CALL_505",
             "bid": 3.0,
             "ask": 3.2,
             "delta": 0.45,
@@ -253,10 +259,9 @@ def _patch_chain(
     schwab_error: Exception | None = None,
     cv_error: Exception | None = None,
 ) -> dict:
-    """Wire fakes into _fetch_options_chain_with_enrichment / _options_chain_execute."""
-    import openbb_agent_cli.executors as executors_module
-    import openbb_finance.registry as registry_module
-    from openbb_finance.models.equity_options_chain import FinanceOptionsChainFetcher
+    """Wire fakes into the library chain path (registry + CV extractor)."""
+    import openbb_finance.models.derivatives_options_chain as chain_mod
+    import openbb_finance.models.equity_options_chain as cv_mod
 
     calls: dict = {"cv_requests": 0}
 
@@ -277,21 +282,54 @@ def _patch_chain(
         def get(self, name):
             return self._schwab if name == "schwab" else None
 
-    async def fake_aextract(query, credentials, **kwargs):
+    async def fake_fetch_chains(symbol, **kwargs):
         calls["cv_requests"] += 1
         if cv_error is not None:
             raise cv_error
-        return {"records": list(cv_records or []), "contract_count": 99999}
+        return _pack_cv_chain(symbol, cv_records or [])
 
-    monkeypatch.setattr(registry_module, "build_default_registry", FakeRegistry)
-    monkeypatch.setattr(FinanceOptionsChainFetcher, "aextract_data", fake_aextract)
-    monkeypatch.setattr(executors_module, "_cv_api_key", lambda: "k" if cv_enabled else "")
+    # Only the CV HTTP call is replaced: the real flattening (``_flatten_chain``) runs on the packed payload.
+    monkeypatch.setattr(chain_mod, "build_default_registry", FakeRegistry)
+    monkeypatch.setattr(cv_mod.cv, "fetch_chains", fake_fetch_chains)
+    monkeypatch.setattr(chain_mod, "_cv_api_key", lambda: "k" if cv_enabled else "")
     return calls
 
 
-def test_chain_schwab_anchors_keys_and_cv_only_fills_missing_fields(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
+def _pack_cv_chain(symbol: str, flat_rows: list[dict]) -> dict:
+    """Pack flattened fixture rows (snake_case, openbb or CV field names) into CV's nested chain shape."""
+    from openbb_finance.sources import convexvalue as cv
 
+    # openbb field name -> CV field name (``_flatten_chain`` renames these)
+    openbb_to_cv = {
+        "theoretical_price": "fair_market_value",
+        "mark": "midpoint",
+        "volume": "day_volume",
+        "vwap": "day_vwap",
+    }
+    by_exp: dict[str, list[list]] = {}
+    for row in flat_rows:
+        field_array: list[object] = [None] * len(cv.CHAIN_FIELDS)
+        for idx, cv_name in enumerate(cv.CHAIN_FIELDS):
+            value = row.get(cv_name, row.get(next((o for o, c in openbb_to_cv.items() if c == cv_name), "")))
+            if value is not None:
+                field_array[idx] = value
+        field_array[0] = str(row.get("expiration"))[:10]
+        field_array[1] = row.get("strike")
+        field_array[2] = row.get("option_type", "call")
+        strike_row = [row.get("strike"), None, None]
+        side = 1 if row.get("option_type", "call") == "call" else 2
+        strike_row[side] = field_array
+        by_exp.setdefault(str(row.get("expiration"))[:10], []).append(strike_row)
+    chain = [{"expiration": exp, "strikes": strikes} for exp, strikes in by_exp.items()]
+    return {"symbol": symbol, "chain": chain, "contract_count": 99999}
+
+
+def _run_chain(**params: dict):
+    result = api.fetch("derivatives.options.chain", **params)
+    return result.to_dicts(), result.metadata
+
+
+def test_chain_schwab_anchors_keys_and_cv_only_fills_missing_fields(monkeypatch: pytest.MonkeyPatch):
     calls = _patch_chain(
         monkeypatch,
         schwab_records=_schwab_chain_rows(),
@@ -299,28 +337,17 @@ def test_chain_schwab_anchors_keys_and_cv_only_fills_missing_fields(monkeypatch:
         cv_records=_cv_chain_rows(),
     )
 
-    records, meta = _options_chain_execute(
-        {
-            "symbol": "SPY",
-            "dte_min": 0,
-            "dte_max": 45,
-            "atm": 20,
-            "sort_by": "open_interest",
-            "sort_dir": "desc",
-            "limit": 0,
-        }
+    records, meta = _run_chain(
+        symbol="SPY", dte_min=0, dte_max=45, atm=20, sort_by="open_interest", sort_dir="desc", limit=0
     )
 
     exp = _near_exp(3)
-    by_key = {(r["expiration"], r["strike"], r["option_type"]): r for r in records}
+    by_key = {(r["expiration"][:10], r["strike"], r["option_type"]): r for r in records}
     # The result key set is a subset of the Schwab keys: the in-window CV-only
     # contract (exp+4, strike 502) never survives.
-    assert set(by_key) == {
-        (exp, 500.0, "call"),
-        (exp, 505.0, "call"),
-    }
+    assert set(by_key) == {(exp.isoformat(), 500.0, "call"), (exp.isoformat(), 505.0, "call")}
 
-    matched = by_key[(exp, 500.0, "call")]
+    matched = by_key[(exp.isoformat(), 500.0, "call")]
     # CV bid/ask are null on the matched row, but Schwab values stay untouched.
     assert matched["bid"] == 5.0
     assert matched["ask"] == 5.3
@@ -348,11 +375,33 @@ def test_chain_schwab_anchors_keys_and_cv_only_fills_missing_fields(monkeypatch:
     assert meta["window"]["dte_max"] == 45
     assert meta["window"]["span"] == 45
     assert meta["atm"] == 20
+    assert meta["sort_by"] == "open_interest" and meta["sort_dir"] == "desc"
+
+
+def test_chain_default_limit_atm_and_sort(monkeypatch: pytest.MonkeyPatch):
+    exp = _near_exp(3)
+    rows = []
+    for strike in (500.0, 505.0, 510.0):
+        rows.append(
+            {
+                "symbol": "SPY",
+                "expiration": exp,
+                "strike": strike,
+                "option_type": "call",
+                "contract_symbol": f"SPY_CALL_{int(strike)}",
+                "underlying_price": 505.0,
+                "open_interest": strike,
+            }
+        )
+    _patch_chain(monkeypatch, schwab_records=rows, contract_count=3, cv_enabled=False)
+
+    records, meta = _run_chain(symbol="SPY")
+    # Default: atm=20 keeps all three, limit=50 keeps all, sorted by open_interest desc.
+    assert [r["strike"] for r in records] == [510.0, 505.0, 500.0]
+    assert meta["atm"] == 20 and meta["returned"] == 3
 
 
 def test_chain_cv_failure_keeps_schwab_rows_and_reports_failed(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     _patch_chain(
         monkeypatch,
         schwab_records=_schwab_chain_rows(),
@@ -361,19 +410,17 @@ def test_chain_cv_failure_keeps_schwab_rows_and_reports_failed(monkeypatch: pyte
         cv_error=RuntimeError("CV down"),
     )
 
-    records, meta = _options_chain_execute({"symbol": "SPY", "limit": 0})
+    records, meta = _run_chain(symbol="SPY", limit=0)
 
     assert len(records) == 2
     assert all(record.get("vwap") is None for record in records)  # untouched Schwab rows
     assert meta["sources_used"] == ["schwab"]
     assert meta["cv_enrichment"] == "failed"
     assert meta["total"] == 2
+    assert meta["source_errors"][0]["source"] == "convexvalue"
 
 
 def test_chain_schwab_disabled_fails_without_cv_requests(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-    from openbb_finance.sources.base import SourceError
-
     calls = _patch_chain(
         monkeypatch,
         schwab_records=_schwab_chain_rows(),
@@ -381,17 +428,14 @@ def test_chain_schwab_disabled_fails_without_cv_requests(monkeypatch: pytest.Mon
         schwab_enabled=False,
     )
 
-    with pytest.raises(SourceError, match="schwab source is required"):
-        _options_chain_execute({"symbol": "SPY", "limit": 0})
+    with pytest.raises(QueryError, match="schwab source is required"):
+        api.fetch("derivatives.options.chain", symbol="SPY", limit=0)
 
     assert "schwab" not in calls
     assert calls["cv_requests"] == 0
 
 
 def test_chain_schwab_request_error_propagates_without_cv_requests(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-    from openbb_finance.sources.base import SourceError
-
     calls = _patch_chain(
         monkeypatch,
         schwab_records=_schwab_chain_rows(),
@@ -399,15 +443,13 @@ def test_chain_schwab_request_error_propagates_without_cv_requests(monkeypatch: 
         schwab_error=SourceError("schwab-api unreachable"),
     )
 
-    with pytest.raises(SourceError, match="schwab-api unreachable"):
-        _options_chain_execute({"symbol": "SPY", "limit": 0})
+    with pytest.raises(QueryError, match="schwab-api unreachable"):
+        api.fetch("derivatives.options.chain", symbol="SPY", limit=0)
 
     assert calls["cv_requests"] == 0
 
 
 def test_chain_empty_schwab_chain_succeeds_and_skips_cv(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     calls = _patch_chain(
         monkeypatch,
         schwab_records=[],
@@ -415,7 +457,7 @@ def test_chain_empty_schwab_chain_succeeds_and_skips_cv(monkeypatch: pytest.Monk
         cv_records=_cv_chain_rows(),
     )
 
-    records, meta = _options_chain_execute({"symbol": "SPY", "limit": 0})
+    records, meta = _run_chain(symbol="SPY", limit=0)
 
     assert records == []
     assert meta["total"] == 0
@@ -428,8 +470,6 @@ def test_chain_local_date_filter_drops_out_of_window_rows(monkeypatch: pytest.Mo
     """Schwab's server-side window filter is loose; rows outside the resolved
     absolute window are dropped locally, and a fully-filtered-out chain is an
     EMPTY SUCCESS (not an error) that skips CV."""
-    from openbb_agent_cli.executors import _options_chain_execute
-
     far = _near_exp(400)
     out_of_window = [
         {
@@ -449,9 +489,9 @@ def test_chain_local_date_filter_drops_out_of_window_rows(monkeypatch: pytest.Mo
         cv_records=_cv_chain_rows(),
     )
 
-    records, meta = _options_chain_execute({"symbol": "SPY", "dte_min": 0, "dte_max": 45, "limit": 0})
+    records, meta = _run_chain(symbol="SPY", dte_min=0, dte_max=45, limit=0)
 
-    assert [record["expiration"] for record in records] == [_near_exp(3)] * 2
+    assert [record["expiration"][:10] for record in records] == [_near_exp(3).isoformat()] * 2
     assert meta["total"] == 3  # Schwab's own count, pre-filter
 
     only_far = _patch_chain(
@@ -460,15 +500,13 @@ def test_chain_local_date_filter_drops_out_of_window_rows(monkeypatch: pytest.Mo
         contract_count=1,
         cv_records=_cv_chain_rows(),
     )
-    records, meta = _options_chain_execute({"symbol": "SPY", "dte_min": 0, "dte_max": 45, "limit": 0})
+    records, meta = _run_chain(symbol="SPY", dte_min=0, dte_max=45, limit=0)
     assert records == []
     assert meta["cv_enrichment"] == "skipped_empty"
     assert only_far["cv_requests"] == 0
 
 
 def test_chain_expiration_mode_pushes_single_day_window(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     exp = _near_exp(3)
     calls = _patch_chain(
         monkeypatch,
@@ -478,7 +516,7 @@ def test_chain_expiration_mode_pushes_single_day_window(monkeypatch: pytest.Monk
         cv_enabled=False,
     )
 
-    records, meta = _options_chain_execute({"symbol": "SPY", "expiration": exp.isoformat(), "limit": 0})
+    records, meta = _run_chain(symbol="SPY", expiration=exp.isoformat(), limit=0)
 
     assert calls["schwab"]["from_date"] == exp
     assert calls["schwab"]["to_date"] == exp
@@ -491,9 +529,6 @@ def test_chain_expiration_mode_pushes_single_day_window(monkeypatch: pytest.Monk
 
 
 def test_chain_missing_reference_price_raises_integrity_error(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-    from openbb_finance.sources.base import SourceError
-
     rows = [{**row, "underlying_price": None} for row in _schwab_chain_rows()]
     _patch_chain(
         monkeypatch,
@@ -503,13 +538,11 @@ def test_chain_missing_reference_price_raises_integrity_error(monkeypatch: pytes
         cv_enabled=False,
     )
 
-    with pytest.raises(SourceError, match="underlying_price"):
-        _options_chain_execute({"symbol": "SPY", "limit": 0})
+    with pytest.raises(QueryError, match="underlying_price"):
+        api.fetch("derivatives.options.chain", symbol="SPY", limit=0)
 
 
 def test_chain_reference_price_falls_back_to_cv_enrichment(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     exp = _near_exp(3)
     rows = [{**row, "underlying_price": None} for row in _schwab_chain_rows()]
     cv_rows = [
@@ -519,7 +552,7 @@ def test_chain_reference_price_falls_back_to_cv_enrichment(monkeypatch: pytest.M
             "strike": 500.0,
             "option_type": "call",
             "underlying_price": 503.0,
-        },
+        }
     ]
     _patch_chain(
         monkeypatch,
@@ -528,15 +561,13 @@ def test_chain_reference_price_falls_back_to_cv_enrichment(monkeypatch: pytest.M
         cv_records=cv_rows,
     )
 
-    _records, meta = _options_chain_execute({"symbol": "SPY", "limit": 0})
+    _records, meta = _run_chain(symbol="SPY", limit=0)
 
     # Schwab has no price; the matched CV fill provides the reference.
     assert meta["atm_reference_price"] == 503.0
 
 
 def test_chain_atm_selects_shared_nearest_strikes_per_expiration(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     exp = _near_exp(3)
     # Strikes 400/450/500/501/600 around reference 500, both sides at 500/501.
     rows = []
@@ -548,6 +579,7 @@ def test_chain_atm_selects_shared_nearest_strikes_per_expiration(monkeypatch: py
                     "expiration": exp,
                     "strike": strike,
                     "option_type": option_type,
+                    "contract_symbol": f"SPY_{int(strike)}_{option_type}",
                     "underlying_price": 500.5,
                     "open_interest": strike,
                 }
@@ -555,15 +587,13 @@ def test_chain_atm_selects_shared_nearest_strikes_per_expiration(monkeypatch: py
     # Tie case: 500 and 501 are equidistant from 500.5; the LOWER strike wins.
     _patch_chain(monkeypatch, schwab_records=rows, contract_count=10, cv_enabled=False)
 
-    records, _meta = _options_chain_execute({"symbol": "SPY", "atm": 2, "limit": 0})
+    records, _meta = _run_chain(symbol="SPY", atm=2, limit=0)
 
     kept = {(record["strike"], record["option_type"]) for record in records}
     assert kept == {(500.0, "call"), (500.0, "put"), (501.0, "call"), (501.0, "put")}
 
 
 def test_chain_option_type_filter_applies_after_atm(monkeypatch: pytest.MonkeyPatch):
-    from openbb_agent_cli.executors import _options_chain_execute
-
     exp = _near_exp(3)
     rows = []
     for strike in (500.0, 501.0):
@@ -574,12 +604,13 @@ def test_chain_option_type_filter_applies_after_atm(monkeypatch: pytest.MonkeyPa
                     "expiration": exp,
                     "strike": strike,
                     "option_type": option_type,
+                    "contract_symbol": f"SPY_{strike}_{option_type}",
                     "underlying_price": 500.5,
                 }
             )
     _patch_chain(monkeypatch, schwab_records=rows, contract_count=4, cv_enabled=False)
 
-    records, meta = _options_chain_execute({"symbol": "SPY", "atm": 2, "option_type": "put", "limit": 0})
+    records, meta = _run_chain(symbol="SPY", atm=2, option_type="put", limit=0)
 
     assert {(record["strike"], record["option_type"]) for record in records} == {
         (500.0, "put"),
@@ -587,6 +618,54 @@ def test_chain_option_type_filter_applies_after_atm(monkeypatch: pytest.MonkeyPa
     }
     assert meta["filtered"] == 2
     assert meta["returned"] == 2
+
+
+def test_chain_rejects_conflicting_window_params_before_any_request(monkeypatch: pytest.MonkeyPatch):
+    calls = _patch_chain(monkeypatch, schwab_records=_schwab_chain_rows())
+    with pytest.raises(ParameterValidationError, match="mutually exclusive"):
+        api.fetch("derivatives.options.chain", symbol="SPY", expiration="2030-01-18", dte_min=0, dte_max=10)
+    assert "schwab" not in calls
+
+
+def test_chain_rejects_historical_expiration_before_any_request(monkeypatch: pytest.MonkeyPatch):
+    calls = _patch_chain(monkeypatch, schwab_records=_schwab_chain_rows())
+    with pytest.raises(ParameterValidationError, match="today or later"):
+        api.fetch("derivatives.options.chain", symbol="SPY", expiration="2020-01-17")
+    assert "schwab" not in calls
+
+
+def test_chain_limit_truncates_after_sort(monkeypatch: pytest.MonkeyPatch):
+    exp = _near_exp(3)
+    rows = [
+        {
+            "symbol": "SPY",
+            "expiration": exp,
+            "strike": 500.0 + i,
+            "option_type": "call",
+            "contract_symbol": f"SPY_CALL_{500 + i}",
+            "underlying_price": 500.0,
+            "open_interest": float(i),
+        }
+        for i in range(5)
+    ]
+    _patch_chain(monkeypatch, schwab_records=rows, contract_count=5, cv_enabled=False)
+    records, meta = _run_chain(symbol="SPY", limit=2)
+    assert [r["strike"] for r in records] == [504.0, 503.0]  # open_interest desc
+    assert meta["truncated"] is True and meta["filtered"] == 5
+
+
+def test_dashboard_cv_fetcher_contract_unchanged(monkeypatch: pytest.MonkeyPatch):
+    """Dashboard calls transform_query + aextract_data on the CV chain fetcher directly."""
+    from openbb_finance.models.equity_options_chain import FinanceOptionsChainFetcher
+
+    async def fake_fetch_chains(symbol: str):
+        return {"chain": [], "contract_count": 0}
+
+    monkeypatch.setattr("openbb_finance.sources.convexvalue.fetch_chains", fake_fetch_chains)
+    query = FinanceOptionsChainFetcher.transform_query({"symbol": "spy"})
+    data = asyncio.run(FinanceOptionsChainFetcher.aextract_data(query, None))
+    assert data == {"records": [], "contract_count": 0}
+    assert query.symbol == "spy"
 
 
 # ---- SchwabSource.fetch_options_chain -------------------------------------------

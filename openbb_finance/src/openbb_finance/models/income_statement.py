@@ -3,7 +3,8 @@
 Inherits the standard openbb IncomeStatementData and mirrors the openbb-fmp
 field layout: __alias_dict__ maps FMP camelCase -> openbb snake_case, and the
 FMP-specific fields are redeclared as typed extensions. period defaults to
-annual (CV/FMP supports annual, quarter, ttm).
+annual (CV/FMP supports annual, quarter, ttm). ``limit=None`` sends no limit
+upstream; sorting and truncation happen locally in ``transform_data``.
 """
 
 from __future__ import annotations
@@ -12,30 +13,32 @@ from datetime import date as dateType
 from datetime import datetime
 from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.income_statement import (
     IncomeStatementData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
+from openbb_finance.collector import SourceCollector
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import finalize_list
+from openbb_finance.models._list_query import LIMIT_DESCRIPTION, SORT_BY_DESCRIPTION, SORT_DIR_DESCRIPTION
 from openbb_finance.sources import convexvalue as cv
 
 
-class FinanceIncomeStatementQueryParams(ConvexValueQueryParams):
-    """Income statement query.
-
-    Declared as a plain QueryParams (not inheriting IncomeStatementQueryParams)
-    so all fields live in one class. The OpenBB API layer splits standard vs
-    extra params and would inject Query() defaults for provider-specific
-    fields like `period`; keeping everything in one class avoids that.
-    """
+class FinanceIncomeStatementQueryParams(QueryParams):
+    """Income statement query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter", "ttm"] = Field(default="annual")
-    limit: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(default=None, ge=1, description=LIMIT_DESCRIPTION)
+    sort_by: Literal["period_ending", "fiscal_year", "filing_date"] = Field(
+        default="period_ending", description=SORT_BY_DESCRIPTION
+    )
+    sort_dir: Literal["asc", "desc"] = Field(default="desc", description=SORT_DIR_DESCRIPTION)
 
 
 class FinanceIncomeStatementData(IncomeStatementData):
@@ -112,8 +115,11 @@ class FinanceIncomeStatementData(IncomeStatementData):
     weighted_average_diluted_shares_outstanding: int | None = Field(default=None)
 
 
+@command("stocks.fundamental.income", "利润表（ConvexValue/FMP），按 period_ending 降序")
 class FinanceIncomeStatementFetcher(Fetcher[FinanceIncomeStatementQueryParams, list[FinanceIncomeStatementData]]):
     """Fetcher for ConvexValue/FMP income statements."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceIncomeStatementQueryParams:
@@ -125,22 +131,32 @@ class FinanceIncomeStatementFetcher(Fetcher[FinanceIncomeStatementQueryParams, l
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
+        del credentials
+        collector: SourceCollector | None = kwargs.get("collector")
         endpoint = "income-statement-ttm" if query.period == "ttm" else "income-statement"
-        return await cv.fetch_fmp(
-            endpoint,
-            symbol=query.symbol,
-            period=None if query.period == "ttm" else query.period,
-            limit=query.limit if query.limit is not None else 5,
-        )
+        try:
+            rows = await cv.fetch_fmp(
+                endpoint,
+                symbol=query.symbol,
+                period=None if query.period == "ttm" else query.period,
+                limit=query.limit,
+            )
+        except Exception as exc:
+            if collector is not None:
+                collector.record_error("convexvalue", exc)
+            raise
+        if collector is not None:
+            (collector.record_empty if not rows else collector.record_success)("convexvalue")
+        return rows
 
     @staticmethod
     def transform_data(
         query: FinanceIncomeStatementQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceIncomeStatementData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceIncomeStatementData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceIncomeStatementData]]:
+        del kwargs
+        # Validate first so sort_by resolves aliases (period_ending comes from the HTTP row's ``date``).
+        return finalize_list(
+            data, FinanceIncomeStatementData, sort_by=query.sort_by, sort_dir=query.sort_dir, limit=query.limit
+        )

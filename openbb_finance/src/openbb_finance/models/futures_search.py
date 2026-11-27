@@ -9,10 +9,10 @@ from openbb_core.provider.standard_models.futures_instruments import (
     FuturesInstrumentsData,
     FuturesInstrumentsQueryParams,
 )
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.models._routed import collector_from, first_source_with_data, resolve_registry
 
 
 class FinanceFuturesSearchQueryParams(FuturesInstrumentsQueryParams):
@@ -45,8 +45,11 @@ class FinanceFuturesSearchData(FuturesInstrumentsData):
     source: str | None = Field(default=None, description="Selected data source.")
 
 
+@command("futures.search", "期货合约搜索（tdx → akshare 回退）：品种码 / 用户 symbol / 中文名")
 class FinanceFuturesSearchFetcher(Fetcher[FinanceFuturesSearchQueryParams, list[FinanceFuturesSearchData]]):
     """Fetcher for futures search data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceFuturesSearchQueryParams:
@@ -59,17 +62,14 @@ class FinanceFuturesSearchFetcher(Fetcher[FinanceFuturesSearchQueryParams, list[
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
-        for source in registry.ordered_by_names(["tdx", "akshare"]):
-            if not hasattr(source, "fetch_futures_search"):
-                continue
-            try:
-                results = await source.fetch_futures_search(query.query, query.is_symbol)
-                if results:
-                    return results
-            except Exception:
-                continue
-        return []
+        registry = resolve_registry(kwargs)
+        return await first_source_with_data(
+            registry.ordered_by_names(["tdx", "akshare"]),
+            "fetch_futures_search",
+            query.query,
+            is_symbol=query.is_symbol,
+            collector=collector_from(kwargs),
+        )
 
     @staticmethod
     def transform_data(
@@ -78,6 +78,4 @@ class FinanceFuturesSearchFetcher(Fetcher[FinanceFuturesSearchQueryParams, list[
         **kwargs: Any,
     ) -> list[FinanceFuturesSearchData]:
         del query, kwargs
-        if not data:
-            raise EmptyDataError()
         return [FinanceFuturesSearchData.model_validate(item) for item in data]

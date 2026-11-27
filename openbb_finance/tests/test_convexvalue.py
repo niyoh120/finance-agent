@@ -198,7 +198,7 @@ def test_flatten_chain_empty_symbol_returns_empty() -> None:
 def test_build_filters_translates_predicates() -> None:
     q = FinanceOptionsScreenerQueryParams(
         underlying_symbol="spy",
-        option_type="CALL",  # case-insensitive acceptance
+        option_type="call",
         min_open_interest=1000,
         max_iv=0.5,
         delta_min=-0.5,
@@ -249,10 +249,13 @@ async def test_options_query_passthrough_shape(monkeypatch: pytest.MonkeyPatch) 
 
     q = FinanceOptionsQueryFetcher.transform_query({"sql": "SELECT 1"})
     raw = await FinanceOptionsQueryFetcher.aextract_data(q, None)
-    data = FinanceOptionsQueryFetcher.transform_data(q, raw)
+    result = FinanceOptionsQueryFetcher.transform_data(q, raw)
     assert captured["sql"] == "SELECT 1"
-    assert data[0].row_count == 1
-    assert data[0].rows[0]["underlying_ticker"] == "SPY"
+    # One dynamic-column record per row; counts ride in metadata.
+    assert len(result.result) == 1
+    assert result.result[0].underlying_ticker == "SPY"
+    assert result.metadata["row_count"] == 1
+    assert result.metadata["returned"] == 1
 
 
 # ---------- income statement alias mapping ----------
@@ -273,7 +276,7 @@ def test_income_statement_alias_camel_to_snake() -> None:
     }
     q = FinanceIncomeStatementFetcher.transform_query({"symbol": "AAPL"})
     data = FinanceIncomeStatementFetcher.transform_data(q, [raw_row])
-    row = data[0]
+    row = data.result[0]
     assert row.period_ending.isoformat() == "2025-09-27"
     assert row.fiscal_period == "FY"
     assert row.fiscal_year == 2025
@@ -367,17 +370,17 @@ async def test_insider_trading_passes_transaction_type_and_after(monkeypatch: py
     assert captured["after"] == "2025-01-01"
 
 
-# ---------- CLI helpers: _filter_sort_limit ----------
+# ---------- library sort/limit helpers (used by every list command) ----------
 
 
-def test_filter_sort_limit_truncates_and_reports_meta() -> None:
-    pytest.importorskip("openbb_agent_cli")
-    from openbb_agent_cli.cli import _filter_sort_limit
+def test_sort_records_puts_none_last_and_reports_truncation() -> None:
+    from openbb_finance.models._transforms import head, sort_records, truncate_metadata
 
     records = [{"oi": 100}, {"oi": 50}, {"oi": 200}, {"oi": None}]
-    out, meta = _filter_sort_limit(records, sort_by="oi", sort_dir="desc", limit=2)
-    assert [r["oi"] for r in out] == [200, 100]
+    ordered = sort_records(records, sort_by="oi", sort_dir="desc")
+    assert [r["oi"] for r in ordered] == [200, 100, 50, None]
+    limited = head(ordered, 2)
+    meta = truncate_metadata(ordered, limited)
     assert meta["returned"] == 2
     assert meta["filtered"] == 4  # None sorted last, still counted pre-limit
     assert meta["truncated"] is True
-    assert meta["sort_by"] == "oi"

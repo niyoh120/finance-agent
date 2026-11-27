@@ -7,24 +7,28 @@ aggregations that /chains (single-symbol, per-contract) and /screen
 (cross-symbol filtering without aggregation) cannot express: GEX/DEX
 rankings, term structure, market-wide PCR, max pain, OI concentration.
 
-Example SQL templates live in the openbb-agent-cli skill under the
-options.query command reference; the options_snapshots schema (44 fields)
-is also documented there.
+Each result row becomes one ``Data`` record whose columns are the SQL output
+(dynamic schema); server counts and truncation flags ride in metadata. Empty
+strings are meaningful values here (an expression can produce them on
+purpose) and are preserved by the CLI envelope.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.data import Data
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
+from openbb_finance.collector import SourceCollector
+from openbb_finance.commands import command
 from openbb_finance.sources import convexvalue as cv
 
 
-class FinanceOptionsQueryQueryParams(ConvexValueQueryParams):
+class FinanceOptionsQueryQueryParams(QueryParams):
     """Read-only SQL query against options_snapshots."""
 
     sql: str = Field(
@@ -32,22 +36,25 @@ class FinanceOptionsQueryQueryParams(ConvexValueQueryParams):
             "Read-only SELECT or WITH query against the options_snapshots table. DDL/DML are rejected server-side."
         )
     )
-    max_rows: int = Field(default=5000, ge=1, le=50000, description="Result row cap.")
+    max_rows: int = Field(default=5000, ge=1, le=50000, description="Result row cap (server-side).")
 
 
 class FinanceOptionsQueryData(Data):
-    """Result of a /query call: the row list is dynamic (depends on SQL)."""
-
-    rows: list[dict[str, Any]] = Field(default_factory=list)
-    row_count: int = Field(default=0)
-    truncated: bool = Field(default=False, description="True if max_rows cut the result.")
-    elapsed_ms: int | None = Field(default=None, description="Server-side elapsed time.")
+    """One row of a /query result; columns are dynamic (depend on SQL)."""
 
     model_config = {"extra": "allow"}
 
 
+@command(
+    "derivatives.options.query",
+    "期权自由 SQL 聚合查询（ConvexValue /query，DuckDB 只读）；每个结果行一条记录，列为动态列",
+    dynamic_schema=True,
+    keep_empty_strings=True,
+)
 class FinanceOptionsQueryFetcher(Fetcher[FinanceOptionsQueryQueryParams, list[FinanceOptionsQueryData]]):
-    """Fetcher for ConvexValue /query (aggregate result wrapped in a list)."""
+    """Fetcher for ConvexValue /query (one dynamic-column record per row)."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceOptionsQueryQueryParams:
@@ -59,27 +66,38 @@ class FinanceOptionsQueryFetcher(Fetcher[FinanceOptionsQueryQueryParams, list[Fi
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del credentials, kwargs
-        return await cv.fetch_query(query.sql, max_rows=query.max_rows)
+        del credentials
+        collector: SourceCollector | None = kwargs.get("collector")
+        try:
+            raw = await cv.fetch_query(query.sql, max_rows=query.max_rows)
+        except Exception as exc:
+            if collector is not None:
+                collector.record_error("convexvalue", exc)
+            raise
+        if collector is not None:
+            (collector.record_empty if not raw.get("rows") else collector.record_success)("convexvalue")
+        return raw
 
     @staticmethod
     def transform_data(
         query: FinanceOptionsQueryQueryParams,
         data: dict[str, Any],
         **kwargs: Any,
-    ) -> list[FinanceOptionsQueryData]:
+    ) -> AnnotatedResult[list[FinanceOptionsQueryData]]:
         del query, kwargs
         if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
-            raise cv.ConvexValueError(f"ConvexValue query returned unexpected response shape: {data!r}")
-        rows = data["rows"]
-        # Empty rows is a legitimate successful result (e.g. a SELECT that
-        # matches nothing). Return the wrapper so route consumers get a
-        # consistent empty-success shape.
-        return [
-            FinanceOptionsQueryData(
-                rows=rows,
-                row_count=data.get("row_count", len(rows)),
-                truncated=data.get("truncated", False),
-                elapsed_ms=data.get("elapsed_ms"),
-            )
-        ]
+            raise cv.ConvexValueError("ConvexValue query returned unexpected response shape")
+        rows: list[Any] = data["rows"]
+        # Every result row must be an object; anything else is a malformed response (query failure),
+        # never silently dropped (the row count in metadata must match the records).
+        bad = [row for row in rows if not isinstance(row, dict)]
+        if bad:
+            raise cv.ConvexValueError(f"ConvexValue query returned {len(bad)} malformed row(s)")
+        records = [FinanceOptionsQueryData.model_validate(row) for row in rows]
+        meta = {
+            "returned": len(records),
+            "row_count": int(data.get("row_count", len(rows))),
+            "truncated": bool(data.get("truncated", False)),
+            "elapsed_ms": data.get("elapsed_ms"),
+        }
+        return AnnotatedResult(result=records, metadata=meta)

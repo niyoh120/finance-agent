@@ -1,22 +1,18 @@
-"""Financial ratios from ConvexValue /fmp/stable/ratios.
-
-All ~64 FMP ratio fields retained (camelCase -> snake_case).
-"""
-
 from __future__ import annotations
 
 from typing import Any, Literal
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
+from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.financial_ratios import (
     FinancialRatiosData,
 )
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.models._query_coerce import ConvexValueQueryParams
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.commands import command
+from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
 
 _ALIAS: dict[str, str] = {
     "period_ending": "date",
@@ -28,12 +24,23 @@ _ALIAS: dict[str, str] = {
 }
 
 
-class FinanceFinancialRatiosQueryParams(ConvexValueQueryParams):
+class FinanceFinancialRatiosQueryParams(QueryParams):
     """Financial ratios query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter"] = Field(default="annual")
-    limit: int | None = Field(default=None, ge=1)
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        description="Max records to return. None sends no limit upstream and does not truncate locally.",
+    )
+    sort_by: Literal["period_ending", "fiscal_year"] = Field(
+        default="period_ending", description="Field to sort by locally (applied before limit)."
+    )
+    sort_dir: Literal["asc", "desc"] = Field(
+        default="desc",
+        description="Sort direction for sort_by (applied locally, before limit). None values always sort last.",
+    )
 
 
 class FinanceFinancialRatiosData(FinancialRatiosData):
@@ -104,8 +111,11 @@ class FinanceFinancialRatiosData(FinancialRatiosData):
     working_capital_turnover_ratio: float | None = Field(default=None)
 
 
+@command("stocks.fundamental.ratios", "财务比率（ConvexValue/FMP），按 period_ending 降序")
 class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, list[FinanceFinancialRatiosData]]):
     """Fetcher for ConvexValue/FMP financial ratios."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceFinancialRatiosQueryParams:
@@ -117,16 +127,15 @@ class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, l
         credentials: dict[str, str] | None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        del credentials, kwargs
-        # ratios-ttm exists but uses field names with a TTM suffix
-        # (currentRatioTTM, etc.) that do not map to this model; TTM support
-        # would need a separate Data class, so period is restricted to
-        # annual/quarter here.
-        return await cv.fetch_fmp(
+        del credentials
+        # ratios-ttm uses different field names and would need a separate Data
+        # class, so period is restricted to annual/quarter at the parameter level.
+        return await fetch_fmp_collected(
             "ratios",
+            kwargs.get("collector"),
             symbol=query.symbol,
             period=query.period,
-            limit=query.limit if query.limit is not None else 5,
+            limit=query.limit,
         )
 
     @staticmethod
@@ -134,8 +143,12 @@ class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, l
         query: FinanceFinancialRatiosQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceFinancialRatiosData]:
-        del query, kwargs
-        if not data:
-            raise EmptyDataError()
-        return [FinanceFinancialRatiosData.model_validate(row) for row in data]
+    ) -> AnnotatedResult[list[FinanceFinancialRatiosData]]:
+        del kwargs
+        return finalize_list(
+            data,
+            FinanceFinancialRatiosData,
+            sort_by=query.sort_by,
+            sort_dir=query.sort_dir,
+            limit=query.limit,
+        )

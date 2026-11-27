@@ -6,10 +6,10 @@ from typing import Any
 
 from openbb_core.provider.abstract.fetcher import Fetcher
 from openbb_core.provider.standard_models.etf_search import EtfSearchData, EtfSearchQueryParams
-from openbb_core.provider.utils.errors import EmptyDataError
 from pydantic import Field
 
-from openbb_finance.registry import build_default_registry
+from openbb_finance.commands import command
+from openbb_finance.models._routed import SINGLE, collector_from, first_source_with_data, resolve_registry
 
 
 class FinanceEtfSearchData(EtfSearchData):
@@ -18,8 +18,11 @@ class FinanceEtfSearchData(EtfSearchData):
     source: str | None = Field(default=None, description="Selected data source.")
 
 
+@command("etf.search", "ETF 搜索（单源：eastmoney）")
 class FinanceEtfSearchFetcher(Fetcher[EtfSearchQueryParams, list[FinanceEtfSearchData]]):
     """Fetcher for ETF search data."""
+
+    require_credentials = False
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> EtfSearchQueryParams:
@@ -32,17 +35,14 @@ class FinanceEtfSearchFetcher(Fetcher[EtfSearchQueryParams, list[FinanceEtfSearc
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        registry = kwargs.get("registry") or build_default_registry()
-        for source in registry.ordered_by_names(["eastmoney"]):
-            if not hasattr(source, "fetch_etf_search"):
-                continue
-            try:
-                results = await source.fetch_etf_search(query.query or "")
-                if results:
-                    return results
-            except Exception:
-                continue
-        return []
+        registry = resolve_registry(kwargs)
+        return await first_source_with_data(
+            registry.ordered_by_names(["eastmoney"]),
+            "fetch_etf_search",
+            query.query or "",
+            collector=collector_from(kwargs),
+            mode=SINGLE,
+        )
 
     @staticmethod
     def transform_data(
@@ -51,6 +51,4 @@ class FinanceEtfSearchFetcher(Fetcher[EtfSearchQueryParams, list[FinanceEtfSearc
         **kwargs: Any,
     ) -> list[FinanceEtfSearchData]:
         del query, kwargs
-        if not data:
-            raise EmptyDataError()
         return [FinanceEtfSearchData.model_validate(item) for item in data]

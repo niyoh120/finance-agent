@@ -8,8 +8,6 @@ from openbb_finance.models.technical_indicators import (
     FinanceTechnicalIndicatorsQueryParams,
 )
 
-from openbb_finance import provider
-
 
 class FakeRegistry:
     def ordered_by_names(self, names):
@@ -54,8 +52,9 @@ async def test_technical_indicators_are_computed_from_routed_prices():
     )
     result = FinanceTechnicalIndicatorsFetcher.transform_data(query, data)
 
-    assert len(result) == 60
-    row = result[-1]
+    assert len(result.result) == 60
+    row = result.result[-1]
+    assert result.metadata["indicators"] == query.indicators
     assert isinstance(row, FinanceTechnicalIndicatorsData)
     assert row.symbol == "600519.XSHG"
     assert row.source == "tdx"
@@ -79,7 +78,9 @@ async def test_technical_indicators_are_computed_from_routed_prices():
 
 
 def test_technical_indicators_fetcher_registered():
-    assert provider.fetcher_dict["TechnicalIndicators"] is FinanceTechnicalIndicatorsFetcher
+    from openbb_finance.commands import get_command
+
+    assert get_command("technical.indicators") is FinanceTechnicalIndicatorsFetcher
 
 
 def test_technical_indicators_preserve_intraday_datetime():
@@ -101,4 +102,4 @@ def test_technical_indicators_preserve_intraday_datetime():
         ],
     )
 
-    assert result[0].date == moment
+    assert result.result[0].date == moment
