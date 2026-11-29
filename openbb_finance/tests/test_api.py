@@ -83,9 +83,23 @@ def test_list_commands_covers_every_decorated_fetcher() -> None:
 def test_expected_commands_present_and_absent() -> None:
     names = _names()
     assert {"derivatives.options.query", "equity.screener.fields", "derivatives.options.chain"} <= names
-    assert "economy.available-indicators" not in names
     assert "derivatives.options.unusual" not in names
-    assert names == {n.replace("-", "_") for n in names}  # underscore form only
+
+
+def test_command_names_follow_the_openbb_kebab_convention() -> None:
+    """OpenBB's command vocabulary is kebab-case (``economy.available-indicators``, ``equity.price.historical``).
+
+    A multi-word command registered with an underscore would be discoverable under a name no
+    OpenBB client, doc or ``--help`` example uses, so the convention is enforced for every name.
+    """
+    names = _names()
+    assert names == {n.replace("_", "-") for n in names}  # no underscores anywhere
+    assert "economy.available-indicators" in names
+    assert "stocks.earnings-calendar" in names
+    assert "stocks.insider-trading" in names
+    # The underscore spellings are gone: they would be a second, undocumented name for one Fetcher.
+    for underscore in ("economy.available_indicators", "stocks.earnings_calendar", "stocks.insider_trading"):
+        assert underscore not in names
 
 
 def test_internal_cv_chain_fetcher_is_not_a_command() -> None:
@@ -431,12 +445,17 @@ async def test_index_snapshots_falls_back_to_eastmoney_and_reports_tickflow(
 async def test_list_commands_return_everything_without_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """No implicit upstream limit and no local truncation: fixtures exceed the old caps."""
     many_news = [
-        {"date": f"2026-01-{(i % 28) + 1:02d}", "title": f"n{i}", "url": f"https://n/{i}", "source": "futunn"}
+        {
+            "date": datetime(2026, 1, (i % 28) + 1, 12, 0, tzinfo=timezone.utc),
+            "title": f"n{i}",
+            "url": f"https://n/{i}",
+            "source": "futunn",
+        }
         for i in range(80)
     ]
     seen: dict[str, Any] = {}
 
-    async def fake_fetch_news(query, limit):
+    async def fake_fetch_news(query, limit=None, **kwargs):
         seen["news_limit"] = limit
         return many_news
 
@@ -457,9 +476,13 @@ async def test_list_commands_return_everything_without_limit(monkeypatch: pytest
     registry = FakeRegistry({"futunn": futunn})
     monkeypatch.setattr(routed, "build_default_registry", lambda: registry)
 
-    news = api.fetch("news.company", symbol="AAPL")
-    assert len(news.records) == 80  # > old 50 cap
-    assert seen["news_limit"] is None
+    # The news commands are paged by contract (limit defaults to 100, capped at 500): the snapshot
+    # source is asked for offset + limit rows, and the page is cut after the merge.
+    # The snapshot source is asked for its whole (bounded) page: the library filters, sorts and cuts.
+    news = api.fetch("news.company", symbol="00700.HK", start_date="2026-01-01", end_date="2026-01-31")
+    assert len(news.records) == 80 and seen["news_limit"] is None and news.metadata["page"]["has_more"] is False
+    news = api.fetch("news.company", symbol="00700.HK", start_date="2026-01-01", end_date="2026-01-31", limit=50)
+    assert len(news.records) == 50 and seen["news_limit"] is None and news.metadata["page"]["has_more"] is True
 
     for name in (
         "stocks.fundamental.income",
@@ -467,7 +490,7 @@ async def test_list_commands_return_everything_without_limit(monkeypatch: pytest
         "stocks.fundamental.cash",
         "stocks.fundamental.ratios",
         "stocks.estimates",
-        "stocks.insider_trading",
+        "stocks.insider-trading",
         "stocks.filings",
         "government.trades",
     ):
@@ -478,19 +501,20 @@ async def test_list_commands_return_everything_without_limit(monkeypatch: pytest
 
 
 async def test_news_limit_is_a_total_across_merged_sources(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``limit`` applies once to the merged list; each source is still asked for its maximum page."""
+    """``limit`` applies once to the merged list. Each source is asked for ``offset + limit`` rows (a
+    source never needs more than the caller's page can reach), and the page is cut after the merge."""
     calls: dict[str, Any] = {}
 
-    async def finnhub_news(query, limit):
+    async def finnhub_news(query, limit=None, *, start_date=None, end_date=None):
         calls["finnhub"] = limit
         return [
-            {"date": "2026-01-02", "title": "f1", "url": "https://f/1"},
-            {"date": "2026-01-01", "title": "f0", "url": "https://f/0"},
+            {"date": "2026-01-02", "title": "f1", "url": "https://f/1", "source": "finnhub"},
+            {"date": "2026-01-01", "title": "f0", "url": "https://f/0", "source": "finnhub"},
         ]
 
-    async def futunn_news(query, limit):
+    async def futunn_news(query, limit=None, *, start_date=None, end_date=None, keyword=None):
         calls["futunn"] = limit
-        return [{"date": "2026-01-03", "title": "u2", "url": "https://u/2"}]
+        return [{"date": "2026-01-03", "title": "u2", "url": "https://u/2", "source": "futunn"}]
 
     registry = FakeRegistry(
         {
@@ -502,10 +526,17 @@ async def test_news_limit_is_a_total_across_merged_sources(monkeypatch: pytest.M
     registry.sources["futunn"].fetch_news = futunn_news
     monkeypatch.setattr(routed, "build_default_registry", lambda: registry)
 
-    result = api.fetch("news.company", symbol="AAPL", limit=1)
-    assert calls == {"finnhub": None, "futunn": None}
-    assert [r.title for r in result.records] == ["f1"]
-    assert len(api.fetch("news.company", symbol="AAPL").records) == 3
+    # finnhub is a US source, futunn serves HK/CN: route each through its own market.
+    # The snapshot sources are taken whole (their own page cap bounds them) and the page is cut after
+    # the merge: the union's newest row is page 0 whatever the sources' own order.
+    result = api.fetch("news.company", symbol="AAPL", start_date="2026-01-01", end_date="2026-01-03", limit=1)
+    assert calls["finnhub"] is None and [r.title for r in result.records] == ["f1"]  # newest of the union
+    result = api.fetch("news.company", symbol="AAPL", start_date="2026-01-01", end_date="2026-01-03")
+    assert len(result.records) == 2 and result.metadata["page"]["total"] == 2
+    result = api.fetch("news.company", symbol="AAPL", start_date="2026-01-01", end_date="2026-01-03", limit=1, offset=1)
+    assert [r.title for r in result.records] == ["f0"]
+    result = api.fetch("news.company", symbol="00700.HK", start_date="2026-01-01", end_date="2026-01-03", limit=1)
+    assert calls["futunn"] is None and [r.title for r in result.records] == ["u2"]
 
 
 async def test_equity_historical_limit_returns_newest_n(registry: FakeRegistry) -> None:
@@ -849,13 +880,28 @@ async def test_multi_source_fallback_reports_failed_sources(registry: FakeRegist
 
 
 async def test_placeholder_sources_never_appear_in_source_errors(registry: FakeRegistry) -> None:
-    # openbb source has no fetch_news: it is skipped before any request.
+    # Sources without the capability are skipped before any request (never in source_errors).
     futunn = FakeSource("futunn", methods=("fetch_news",), error=RuntimeError("futunn down"))
     registry.sources["futunn"] = futunn
     registry.sources["openbb"] = FakeSource("openbb", methods=())
-    result = api.fetch("news.company", symbol="AAPL")
+    result = api.fetch("news.company", symbol="00700.HK")
     assert result.records == []
     assert [e["source"] for e in result.metadata["source_errors"]] == ["futunn"]
+
+
+async def test_news_defaults_resolve_on_utc_days_and_reversed_window_is_a_parameter_error() -> None:
+    """Omitted / None dates share one library default; a reversed window fails before any request."""
+    fetcher = get_command("news.world")
+    assert fetcher.transform_query({}).start_date is None
+    assert fetcher.transform_query({"start_date": None, "end_date": None}).end_date is None
+    from openbb_finance.models._windows import resolve_news_window
+
+    today = date(2026, 6, 30)
+    assert resolve_news_window(None, None, today=today) == (date(2026, 6, 24), today)
+    assert resolve_news_window(None, date(2026, 6, 10), today=today) == (date(2026, 6, 4), date(2026, 6, 10))
+    assert resolve_news_window(date(2026, 6, 10), None, today=today) == (date(2026, 6, 10), today)
+    with pytest.raises(ParameterValidationError):
+        api.fetch("news.world", start_date="2026-06-10", end_date="2026-06-01")
 
 
 async def test_index_available_falls_back_to_static_catalogue(registry: FakeRegistry) -> None:

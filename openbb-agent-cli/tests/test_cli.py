@@ -567,7 +567,7 @@ def test_unraisable_third_party_exception_is_a_redacted_warning_not_a_traceback(
     not_a_dir = tmp_path / "cache-is-a-file"
     not_a_dir.touch()
     monkeypatch.setattr(econdb_helpers, "get_user_cache_directory", lambda: str(not_a_dir))
-    code, payload, err = run_cli(["economy.available_indicators"], capsys)
+    code, payload, err = run_cli(["economy.available-indicators"], capsys)
     gc.collect()  # collect the half-constructed cache object now, while stderr is captured
     err += capsys.readouterr().err
     assert code == 0 and len(payload["results"]) >= 6

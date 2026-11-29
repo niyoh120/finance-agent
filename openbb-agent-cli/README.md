@@ -35,7 +35,8 @@ mise run install
 
 - `results`: 数据记录数组，与 `api.fetch(...).to_dicts()` 逐条一致：`null` 原样输出（JSON `null`），空字符串、`0`、`false`、空数组和空对象保留，`derivatives.options.query` 的 SQL `NULL` 列不会被丢弃。
 - `_schema`: 字段名到含义的短描述映射，来自库的 `describe()`。动态列命令（`equity.screener`、`derivatives.options.screener`、`derivatives.options.query`）省略 `_schema`。
-- `_meta`: 元信息。列表类命令带 `returned`/`filtered`（截断时 `truncated=true`）；多源命令在 `source_errors` 列出实际请求失败的源（`{source, category, message}`，已脱敏）；历史行情盘中触发时带 `last_bar_partial=true`。
+- `_meta`: 元信息。列表类命令带 `returned`/`filtered`（截断时 `truncated=true`）；多源命令在 `source_errors` 列出实际请求失败的源（`{source, category, message}`，已脱敏）；新闻与日历命令的分段/分页故障另带 `coverage`（`{source, status, gaps: [{scope, category, message}]}`，`scope` 定位到日期段与页号）；历史行情盘中触发时带 `last_bar_partial=true`。
+- 新闻与财经日历是整行并集：每行字段全部来自单一 `source`。`news.company` 的 `symbols` 只放供应商给文章附加的证券标签；行为什么被选中由 `_meta.match` 说明（`symbol` 供应商标签 / `keyword` 关键词命中 / `market_feed` 全市场信息流）。`_meta.duplicates` 列出被折叠的重复来源。
 - 空结果是成功：`results` 为空数组。
 - `batch` 成功子查询各自携带 `{results, _schema?, _meta?}`，错误集中在 `errors`。
 
@@ -81,7 +82,7 @@ openbb-agent-cli economy.indicators --symbol PMI --country china
 openbb-agent-cli economy.indicators --symbol main --country US
 openbb-agent-cli economy.cpi --country united_states --transform yoy
 openbb-agent-cli economy.gdp.nominal --country china
-openbb-agent-cli economy.available_indicators
+openbb-agent-cli economy.available-indicators
 # 技术指标
 openbb-agent-cli technical.indicators 600519.XSHG --indicators rsi --indicators macd --limit 30
 # 期权（ConvexValue；chain 另需 SCHWAB_API_BASE_URL）
@@ -103,8 +104,8 @@ openbb-agent-cli etf.holdings SPY --limit 20
 | `derivatives.options.historical` | 期权合约历史 K 线（ConvexValue /mas/aggs），起止日期必填 |
 | `derivatives.options.query` | 期权自由 SQL 聚合查询（ConvexValue /query，DuckDB 只读）；每个结果行一条记录，列为动态列（动态列，保留空串） |
 | `derivatives.options.screener` | 期权跨标的筛选（ConvexValue /screen），服务端过滤排序（动态列） |
-| `economy.available_indicators` | 可用宏观指标目录：中国 AKShare 静态目录 + EconDB 目录 |
-| `economy.calendar` | 经济日历事件（多源聚合） |
+| `economy.available-indicators` | 可用宏观指标目录：中国 AKShare 静态目录 + EconDB 目录 |
+| `economy.calendar` | 财经日历（FMP ∪ 富途经济数据并集，可选国家与单源） |
 | `economy.cpi` | CPI：中国走 AKShare，其他国家走 OECD provider；默认 united_states / yoy |
 | `economy.gdp.nominal` | 名义 GDP：中国走 AKShare，其他国家走 OECD provider；默认 china |
 | `economy.indicators` | 宏观经济指标：中国走 AKShare，其他国家走 EconDB provider；country 默认 None |
@@ -125,15 +126,16 @@ openbb-agent-cli etf.holdings SPY --limit 20
 | `index.price.historical` | 指数历史 K 线（多源回退路由，支持分钟线）；limit 取最新 N 根 |
 | `index.search` | 指数搜索（单源：eastmoney） |
 | `index.snapshots` | 指数快照（多源回退：tickflow → eastmoney）；region 默认 us |
-| `news.company` | 公司新闻（多源聚合） |
-| `news.world` | 全球新闻（多源聚合） |
+| `news.company` | 公司新闻（美股 Finnhub + FMP 并集，中港富途关键词搜索，省略 symbol 取全市场） |
+| `news.world` | 全球新闻（Finnhub + FMP + 富途快讯按有效 URL 并集） |
+| `stocks.earnings-calendar` | 财报日历（美股 FMP 按挂牌地筛选，中港富途） |
 | `stocks.estimates` | 分析师预测（ConvexValue/FMP），按 date 降序 |
 | `stocks.filings` | SEC 8-K 文件（ConvexValue/FMP），按 filing_date 降序 |
 | `stocks.fundamental.balance` | 资产负债表（ConvexValue/FMP），按 period_ending 降序 |
 | `stocks.fundamental.cash` | 现金流量表（ConvexValue/FMP），按 period_ending 降序 |
 | `stocks.fundamental.income` | 利润表（ConvexValue/FMP），按 period_ending 降序 |
 | `stocks.fundamental.ratios` | 财务比率（ConvexValue/FMP），按 period_ending 降序 |
-| `stocks.insider_trading` | 内部人交易（ConvexValue/FMP），按 filing_date 降序 |
+| `stocks.insider-trading` | 内部人交易（ConvexValue/FMP），按 filing_date 降序 |
 | `technical.indicators` | 技术指标（基于路由历史价格计算）；limit 取最新 N 根 |
 <!-- END GENERATED: commands -->
 
@@ -289,7 +291,7 @@ openbb-agent-cli etf.holdings SPY --limit 20
 
 返回字段由查询决定（动态列）。
 
-### `economy.available_indicators`
+### `economy.available-indicators`
 
 可用宏观指标目录：中国 AKShare 静态目录 + EconDB 目录
 
@@ -317,23 +319,30 @@ openbb-agent-cli etf.holdings SPY --limit 20
 
 ### `economy.calendar`
 
-经济日历事件（多源聚合）
+财经日历（FMP ∪ 富途经济数据并集，可选国家与单源）
+
+- source=auto: FMP economic calendar (ConvexValue) and Futu economic data as a whole-row union; the same UTC minute + normalized region + full indicator name keeps the FMP row (translations differ: both rows stay; rows of one source merge only when identical). source=convexvalue or futunn: that source only; it is QUERY_ERROR when it is not configured or no request succeeds, and rows plus metadata.coverage when some requests succeed.
+- country is optional: normalized to an ISO code, mapped to Futu's nation, and rows are filtered on their real region (Futu returns CN, HK and TW together). Dates are UTC days, closed on both ends, default UTC today. FMP keeps speeches, holidays and pending releases (actual null); a real 0 is data. FMP is read in <=7-day segments (the endpoint does not paginate: a page repeating the previous one is the end); Futu along its cursor to the last page, and without `country` the combined answer is checked against one chain per nation code (missing regional events are added). Failed segments, pages or region chains are reported in metadata.coverage (source, date range, page, region) and source_errors. Forced paging: `limit` defaults to 500 (cap 2000) and cannot be lifted, `offset` (at most 2000) pages through; the FMP segments are read in date order only as far as offset + limit dated rows that pass the country filter, and one invocation issues at most 400 upstream page requests (a visible gap beyond).
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--start-date` | date | 否 | — | Start date of the data, in YYYY-MM-DD format. |
-| `--end-date` | date | 否 | — | End date of the data, in YYYY-MM-DD format. |
+| `--start-date` | date | 否 | — | Start date (inclusive, UTC). Default: UTC today. |
+| `--end-date` | date | 否 | — | End date (inclusive, UTC). Default: start_date. |
+| `--country` | str | 否 | — | ISO code or country name (US, CN, china, 德国...). Omit for every available region. |
+| `--limit` | int | 否 | `500` | Max records returned (after merging and sorting); default 500, at most 2000. Page through with offset. |
+| `--offset` | int | 否 | `0` | Rows to skip after merging and sorting (page through with limit). |
+| `--source` | 'auto' \| 'convexvalue' \| 'futunn' | 否 | `auto` | auto = FMP ∪ Futu whole-row union; convexvalue or futunn = that source only. |
 
 返回字段：
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `date` | datetime | The date of the data. |
+| `date` | Any | Event instant, UTC (date-only when the source gives no time). |
 | `country` | str | Country of event. |
 | `category` | str | Category of event. |
 | `event` | str | Event name. |
 | `importance` | str | The importance level for the event. |
-| `source` | str | Source of the data. |
+| `source` | str | Data source of this whole row: convexvalue / futunn. |
 | `currency` | str | Currency of the data. |
 | `unit` | str | Unit of the data. |
 | `consensus` | str \| float | Average forecast among a representative group of economists. |
@@ -825,54 +834,101 @@ ETF 行业权重（ConvexValue/FMP）
 
 ### `news.company`
 
-公司新闻（多源聚合）
+公司新闻（美股 Finnhub + FMP 并集，中港富途关键词搜索，省略 symbol 取全市场）
 
-- Multi-source aggregation; finnhub requires FINNHUB_API_KEY. Sources without the capability are skipped.
-- limit is a total across the merged result; each source is asked for its maximum page (finnhub: one page of all records, futunn: size 50 which is the endpoint maximum).
+- US tickers query Finnhub (FINNHUB_API_KEY) and FMP through ConvexValue (CV_API_KEY); both tag articles with the security (match=symbol). HK/CN codes are searched on Futu by their plain digits (00700.HK -> 00700, 000001.XSHE -> 000001) and flagged match=keyword: the echoed query code is dropped from `symbols`. Without `symbol` the whole-market FMP stock news feed is returned (match=market_feed).
+- Whole-row union: the same UTC publication day + the same full title is one article (URLs are no identity here: one link can carry different articles) and the row of the first source (finnhub, convexvalue, futunn) survives with every field; `_meta.duplicates` lists the sources it absorbed. A shared title prefix alone is not a duplicate. `publisher` is the outlet, `source` the data vendor.
+- Dates are UTC publication days, closed on both ends. With a symbol: a missing start_date means the week ending on end_date (or UTC today). Without a symbol (market feed): no date at all returns the provider's latest page whole; a lone end_date D asks for D's whole UTC day. Forced paging: `limit` defaults to 100 (cap 500) and cannot be lifted, `offset` (at most 500) pages through the merged union; _meta.page carries offset/limit/returned/total/has_more. Finnhub/Futu serve a current snapshot filtered on the window; FMP pages newest-first from page=0 and narrows the window when the page cap or a cursor stall leaves dates uncovered (a request failure is a gap, never narrowed); uncovered dates are reported in metadata.coverage and source_errors.
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--symbol` | str | 否 | — | Symbol to get data for. |
-| `--start-date` | date | 否 | — | Start date of the data, in YYYY-MM-DD format. |
-| `--end-date` | date | 否 | — | End date of the data, in YYYY-MM-DD format. |
-| `--limit` | Annotated | 否 | — | The number of data entries to return. |
+| `--symbol` | str | 否 | — | Symbol to read news for. US tickers query Finnhub and FMP; HK/CN codes (00700.HK, 000001.XSHE) are searched by their plain digits on Futu. Omit for the whole-market stock news feed. |
+| `--start-date` | date | 否 | — | Start date (inclusive, UTC publication day). With a symbol: defaults to the 7-day window ending on end_date (D-6..D, or the last 7 UTC days). Without a symbol (market feed): no date at all returns the provider's latest page; a lone end_date D asks for D only. |
+| `--end-date` | date | 否 | — | End date (inclusive, UTC publication day). Default: UTC today. |
+| `--limit` | int | 否 | `100` | Max records returned (after merging and de-duplicating every source); default 100, at most 500. Page through with offset. |
+| `--offset` | int | 否 | `0` | Rows to skip after merging and de-duplicating (page through with limit). |
 
 返回字段：
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `date` | datetime | The date of the data. The date of publication. |
+| `date` | Any | Publication instant, UTC. |
 | `title` | str | Title of the article. |
 | `author` | str | Author of the article. |
 | `excerpt` | str | Excerpt of the article text. |
 | `body` | str | Body of the article text. |
 | `images` | Any | Images associated with the article. |
 | `url` | str | URL to the article. |
-| `symbols` | str | Symbols associated with the article. |
+| `symbols` | str | Comma-separated security codes the provider attached to the article (never the query keyword). Why the row matched is `_meta.match`. |
+| `source` | str | Data source of this whole row: finnhub / convexvalue / futunn. |
+| `publisher` | str | Publishing outlet as the source reports it (distinct from `source`, the data vendor). |
 
 ### `news.world`
 
-全球新闻（多源聚合）
+全球新闻（Finnhub + FMP + 富途快讯按有效 URL 并集）
 
-- Multi-source aggregation; sources without the capability are skipped. limit is a total across the merged result; each source is asked for its maximum page (finnhub: one page of all records, futunn: pageSize 200).
+- Finnhub general headlines + FMP general news (ConvexValue) + Futu Chinese flash news. The same effective http(s) article URL is one article: finnhub wins, then convexvalue, then futunn; rows without a valid URL are all kept (a shared title alone is no identity: titles are translated).
+- Dates are UTC publication days, closed on both ends; a lone end_date D asks for D's whole UTC day (every source here is a current snapshot), and no date at all returns the providers' latest pages whole (the live first pages hold mostly the previous UTC day). Forced paging: `limit` defaults to 100 (cap 500) and cannot be lifted, `offset` (at most 500) pages through; _meta.page carries offset/limit/returned/total/has_more. `limit` applies after the merge; snapshot sources are taken whole and paged after it; one invocation issues at most 400 upstream page requests.
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `--start-date` | date | 否 | — | Start date of the data, in YYYY-MM-DD format. The default is 2 weeks ago. |
-| `--end-date` | date | 否 | — | End date of the data, in YYYY-MM-DD format. The default is today. |
-| `--limit` | Annotated | 否 | — | The number of data entries to return. The number of articles to return. |
+| `--start-date` | date | 否 | — | Start date (inclusive, UTC publication day). Default: the same day as end_date (one day). |
+| `--end-date` | date | 否 | — | End date (inclusive, UTC publication day). Default: UTC today. |
+| `--limit` | int | 否 | `100` | Max records returned (after merging and de-duplicating every source); default 100, at most 500. Page through with offset. |
+| `--offset` | int | 否 | `0` | Rows to skip after merging and de-duplicating (page through with limit). |
 
 返回字段：
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
-| `date` | datetime | The date of the data. The date of publication. |
+| `date` | Any | Publication instant, UTC. |
 | `title` | str | Title of the article. |
 | `author` | str | Author of the article. |
 | `excerpt` | str | Excerpt of the article text. |
 | `body` | str | Body of the article text. |
 | `images` | Any | Images associated with the article. |
-| `url` | str | URL to the article. |
+| `url` | str | Article URL (empty when the source gives none). |
+| `source` | str | Data source of this whole row: finnhub / convexvalue / futunn. |
+| `publisher` | str | Publishing outlet as the source reports it (distinct from `source`, the data vendor). |
+
+### `stocks.earnings-calendar`
+
+财报日历（美股 FMP 按挂牌地筛选，中港富途）
+
+- market=us: FMP earnings calendar (ConvexValue) filtered by listing venue via available-exchanges and profile.exchange (class shares and unknown dotted codes only, looked up concurrently); US-listed ADRs stay, suffixed foreign listings (GRG.L, 0700.HK) are dropped. US class shares use the dotted form: symbol=BRK.B matches FMP BRK-B and is output as BRK.B.
+- market=hk / cn: Futu earnings calendar by listing market, read in <=7-day segments (longer windows are silently truncated upstream) with the segment's pages fetched concurrently; codes keep their suffix and leading zeros (00700.HK, 000001.XSHE); name, pub_type (raw code), change_ratio and change_price are Futu's; EPS/revenue fields are null.
+- Dates are report dates as the provider publishes them (inclusive): none = UTC today, one end = that day. Forced paging: `limit` defaults to 200 (cap 1000) and cannot be lifted, `offset` (at most 1000) pages through; with sort_by=report_date the upstream is read in date order only as far as offset + limit rows that pass the symbol filter, and a Futu segment is never cut by row count (upstream order is not the final sort key). One invocation issues at most 400 upstream page requests: beyond that the read stops with a visible gap and the rows read so far. FMP is read in <=7-day segments from page=0 to the empty page (a page repeating the previous one stops the chain and is reported as a gap); rows are de-duplicated, sorted by report date then standard symbol (asc by default; sort_dir applies to the primary key). A zero-success source is QUERY_ERROR; partial failures return the rows plus metadata.coverage naming the failed report-date ranges; a row with an invalid report date or a non-numeric cell (N/A) never fails the command (null / dropped).
+
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `--start-date` | date | 否 | — | First report date (inclusive). Default: end_date. |
+| `--end-date` | date | 否 | — | Last report date (inclusive). Default: UTC today. |
+| `--market` | 'us' \| 'hk' \| 'cn' | 否 | `us` | Listing market: us (FMP), hk or cn (Futu). |
+| `--symbol` | str | 否 | — | Keep only this security. US class shares use the dotted form (BRK.B). |
+| `--limit` | int | 否 | `200` | Max records returned (after filtering, sorting and ``offset``); the default applies when omitted or None, the hard cap is MAX_EARNINGS_LIMIT. |
+| `--offset` | int | 否 | `0` | Rows to skip after filtering and sorting (page through with ``limit``). With sort_by=report_date the upstream is read only as far as this window needs. |
+| `--sort-by` | str | 否 | `report_date` | Sort field: report_date (default) or symbol. |
+| `--sort-dir` | 'asc' \| 'desc' | 否 | `asc` | Sort direction: asc (default) or desc. |
+
+返回字段：
+
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `report_date` | date | Report date as the provider publishes it. |
+| `symbol` | str | Security code with its listing suffix (00700.HK, 000001.XSHE) or US ticker (BRK.B). |
+| `name` | str | Company name (Futu). |
+| `eps_previous` | float | The earnings-per-share from the same previously reported period. |
+| `eps_consensus` | float | The analyst conesus earnings-per-share estimate. |
+| `market` | str | Listing market the row was selected by: us / hk / cn. |
+| `source` | str | Data source: convexvalue (FMP) or futunn. |
+| `eps_actual` | float | Reported EPS (FMP). |
+| `eps_estimated` | float | Consensus EPS estimate (FMP). |
+| `revenue_actual` | float | Reported revenue (FMP). |
+| `revenue_estimated` | float | Consensus revenue estimate (FMP). |
+| `last_updated` | str | Date the provider last refreshed the row (FMP). |
+| `pub_type` | Any | Publication session code as given by Futu (raw). |
+| `change_ratio` | Any | Price change ratio as given by Futu (raw). |
+| `change_price` | Any | Price change as given by Futu (raw). |
 
 ### `stocks.estimates`
 
@@ -1218,7 +1274,7 @@ SEC 8-K 文件（ConvexValue/FMP），按 filing_date 降序
 | `tangible_book_value_per_share` | float | tangible_book_value_per_share |
 | `working_capital_turnover_ratio` | float | working_capital_turnover_ratio |
 
-### `stocks.insider_trading`
+### `stocks.insider-trading`
 
 内部人交易（ConvexValue/FMP），按 filing_date 降序
 

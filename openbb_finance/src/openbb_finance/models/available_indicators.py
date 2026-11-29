@@ -222,7 +222,7 @@ class FinanceAvailableIndicatorsData(Data):
     source: str | None = Field(default=None, description="Data source: akshare (static) or econdb.")
 
 
-@command("economy.available_indicators", "可用宏观指标目录：中国 AKShare 静态目录 + EconDB 目录")
+@command("economy.available-indicators", "可用宏观指标目录：中国 AKShare 静态目录 + EconDB 目录")
 class FinanceAvailableIndicatorsFetcher(
     Fetcher[FinanceAvailableIndicatorsQueryParams, list[FinanceAvailableIndicatorsData]]
 ):

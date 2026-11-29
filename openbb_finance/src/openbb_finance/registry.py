@@ -33,6 +33,7 @@ class DataSourceRegistry:
 def build_default_registry() -> DataSourceRegistry:
     from openbb_finance.sources.akshare import AkshareSource
     from openbb_finance.sources.baostock import BaostockSource
+    from openbb_finance.sources.convexvalue_source import ConvexValueSource
     from openbb_finance.sources.eastmoney import EastmoneySource
     from openbb_finance.sources.finnhub import FinnhubSource
     from openbb_finance.sources.futunn import FutunnSource
@@ -52,6 +53,7 @@ def build_default_registry() -> DataSourceRegistry:
         TickflowSource,
         FinnhubSource,
         FutunnSource,
+        ConvexValueSource,
         OpenbbSource,
         SchwabSource,
     ]:

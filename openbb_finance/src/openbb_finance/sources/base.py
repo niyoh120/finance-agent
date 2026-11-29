@@ -64,6 +64,44 @@ class SourceSkippedError(SourceError):
     """
 
 
+#: Upstream HTTP statuses that invalidate the caller's credentials or budget
+#: (auth, payment, rate limit). A source answering with one of these is stopped
+#: for the rest of the command: retrying or narrowing the window cannot help.
+AUTH_STOP_STATUSES: frozenset[int] = frozenset({401, 402, 429})
+
+
+class SourceHttpError(SourceError):
+    """An upstream answered with an error status.
+
+    Carries ``status_code`` so multi-request routes can tell a persistent
+    first-page outage (stop the source) from a bounded transient hiccup (the
+    adapter's own retry may continue). ``fatal`` marks statuses that make every
+    further request of the same source pointless (401/402/429).
+    """
+
+    def __init__(self, message: str, *, status_code: int | None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+    @property
+    def fatal(self) -> bool:
+        """True when no further request to this source can succeed in this command."""
+        return self.status_code in AUTH_STOP_STATUSES
+
+
+class SourceStoppedError(SourceError):
+    """A multi-request route stopped a source after a fatal upstream answer.
+
+    Raised by the paging helpers so the remaining windows/segments of the same
+    source are skipped and reported as a coverage gap instead of being retried.
+    """
+
+    def __init__(self, inner: BaseException, *, scope: str) -> None:
+        super().__init__(f"stopped at {scope}: {inner}")
+        self.inner = inner
+        self.scope = scope
+
+
 def infer_market(symbol: str) -> Market:
     from openbb_finance.sources.symbols import infer_market_from_symbol
 

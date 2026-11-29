@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from openbb_finance.sources.base import SourceHttpError
+
 # ponytail: module-level constants — CV field set is fixed by the backend.
 # Discovered via MCP list_chain_fields (the authoritative 42-field enum).
 OPTIONS_SNAPSHOTS_FIELDS: tuple[str, ...] = (
@@ -132,6 +134,19 @@ class ConvexValueError(RuntimeError):
     """Raised for non-recoverable ConvexValue API failures (4xx after retries)."""
 
 
+class ConvexValueHttpError(ConvexValueError, SourceHttpError):
+    """A ConvexValue endpoint answered with an error HTTP status.
+
+    Subclasses both the historical :class:`ConvexValueError` (Dashboard and
+    model code catch it) and :class:`SourceHttpError` (multi-request routes
+    read ``status_code`` / ``fatal``).
+    """
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        ConvexValueError.__init__(self, message)
+        SourceHttpError.__init__(self, message, status_code=status_code)
+
+
 _client_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
 
 
@@ -181,33 +196,65 @@ def _headers() -> dict[str, str]:
 async def _post(endpoint: str, body: dict[str, Any] | None = None) -> Any:
     """POST to a ConvexValue endpoint and return the parsed JSON response.
 
-    Retries on 5xx (notably FMP upstream 502 HTML pages) using a fixed backoff.
-    Raises ConvexValueError on 4xx (client errors are not retryable) or when
-    the body cannot be parsed as JSON (e.g. an HTML error page after retries).
+    Retries 5xx (notably FMP upstream 502 HTML pages) on a fixed backoff —
+    the only transient class here. 4xx is raised at once: 401/402/429 carry
+    ``fatal=True`` so the paging drivers stop the source (a rate-limited key
+    must not be asked again, and a retry could only make it worse). Raises
+    :class:`ConvexValueHttpError` (a ``ConvexValueError`` carrying the status)
+    on 4xx or when 5xx survives the retries, :class:`ConvexValueError` when
+    the body is not JSON or the request itself failed.
     """
     url = f"{_BASE_URL}/{endpoint.lstrip('/')}"
     payload = body or {}
     last_error: Exception | None = None
-    for attempt, delay in enumerate([0.0, *_RETRY_BACKOFF]):
+    attempts = [0.0, *_RETRY_BACKOFF]
+    attempt = 0
+    while attempt < len(attempts):
+        delay = attempts[attempt]
         if delay:
             await asyncio.sleep(delay)
+        attempt += 1
+        if _stop_requested():
+            raise ConvexValueStoppedError(f"ConvexValue {endpoint}: source stopped, not dispatched")
+        _charge_attempt()  # the one wire-level charge point: one dispatch, one request
         try:
             response = await _get_client().post(url, headers=_headers(), json=payload)
         except httpx.RequestError as exc:
             last_error = ConvexValueError(f"ConvexValue {endpoint} request failed: {exc}")
             continue
         if response.status_code >= 500:
-            last_error = ConvexValueError(f"ConvexValue {endpoint} returned HTTP {response.status_code}")
+            last_error = ConvexValueHttpError(
+                f"ConvexValue {endpoint} returned HTTP {response.status_code}", status_code=response.status_code
+            )
             continue
         if response.status_code >= 400:
-            raise ConvexValueError(
-                f"ConvexValue {endpoint} returned HTTP {response.status_code}: {response.text[:200]}"
+            raise ConvexValueHttpError(
+                f"ConvexValue {endpoint} returned HTTP {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
             )
         try:
             return response.json()
         except ValueError as exc:
             raise ConvexValueError(f"ConvexValue {endpoint} returned non-JSON response: {response.text[:200]}") from exc
     raise last_error or ConvexValueError(f"ConvexValue {endpoint} failed after retries")
+
+
+def _stop_requested() -> bool:
+    """True when the running command already stopped this source (a fatal answer from a sibling)."""
+    from openbb_finance.models._paging import is_stopped
+
+    return is_stopped()
+
+
+class ConvexValueStoppedError(ConvexValueError):
+    """The source stopped while this request was waiting: nothing was dispatched."""
+
+
+def _charge_attempt() -> None:
+    """Reserve one request from the running command's budget (raises when it is spent)."""
+    from openbb_finance.models._paging import charge_active
+
+    charge_active()
 
 
 # ---- endpoint-specific helpers -------------------------------------------

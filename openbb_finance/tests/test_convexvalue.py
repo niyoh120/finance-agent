@@ -140,6 +140,31 @@ async def test_post_raises_after_exhausting_retries(monkeypatch: pytest.MonkeyPa
         await cv._post("query", {})
 
 
+async def test_post_429_is_fatal_and_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rate-limited key is raised at once with ``fatal`` so the paging drivers stop the source (no retry,
+    as in the repository's original client: a retry could only deepen the limit)."""
+    monkeypatch.setenv("CV_API_KEY", "k")
+    stub = _StubClient([_StubResponse(429, {}), _StubResponse(200, []), _StubResponse(200, [])])
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: stub)
+    with pytest.raises(cv.ConvexValueHttpError) as excinfo:
+        await cv._post("fmp/stable/earnings-calendar", {})
+    assert excinfo.value.status_code == 429 and excinfo.value.fatal
+    assert len(stub.calls) == 1
+
+
+async def test_post_401_and_402_are_fatal_but_400_and_404_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CV_API_KEY", "k")
+    for status, fatal in ((401, True), (402, True), (400, False), (404, False)):
+        stub = _StubClient([_StubResponse(status, "x")])
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **_: stub)
+        for loop in list(cv._client_by_loop):
+            cv._client_by_loop.pop(loop, None)  # the per-loop client cache must pick up the new stub
+        with pytest.raises(cv.ConvexValueHttpError) as excinfo:
+            await cv._post("fmp/stable/earnings-calendar", {})
+        assert excinfo.value.status_code == status and excinfo.value.fatal is fatal
+        assert len(stub.calls) == 1
+
+
 async def test_post_raises_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CV_API_KEY", raising=False)
     with pytest.raises(cv.ConvexValueError, match="CV_API_KEY"):

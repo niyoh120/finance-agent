@@ -7,8 +7,8 @@
 | `economy.indicators` | AKShare | EconDB | 经济指标时间序列 |
 | `economy.cpi` | AKShare | OECD | 消费者价格指数 |
 | `economy.gdp.nominal` | AKShare | OECD | 名义 GDP |
-| `economy.available_indicators` | 静态目录 | EconDB 目录 | 可用指标目录（两者合并） |
-| `economy.calendar` | futunn / akshare 聚合 | — | 财经日历事件 |
+| `economy.available-indicators` | 静态目录 | EconDB 目录 | 可用指标目录（两者合并） |
+| `economy.calendar` | 富途经济数据（`nation=1` 含 HK/TW） | FMP `economic-calendar` | 财经日历：`source=auto` 为两者整行并集，可单选 |
 
 ## 中国指标（AKShare）
 
@@ -45,7 +45,7 @@ r = api.fetch("economy.indicators", symbol="main", country="US", frequency="quar
 r = api.fetch("economy.indicators", symbol="CPI", country="US,DE", transform="toya")
 
 # EconDB 指标目录（`symbol` 可直接用于 economy.indicators）
-r = api.fetch("economy.available_indicators")
+r = api.fetch("economy.available-indicators")
 
 # OECD CPI（默认 country=united_states, transform=yoy；country 支持逗号分隔和 'all'）
 r = api.fetch("economy.cpi", country="united_states", transform="yoy", frequency="quarter")
@@ -62,7 +62,7 @@ openbb-agent-cli economy.indicators --symbol PMI --country china
 openbb-agent-cli economy.indicators --symbol main --country US
 openbb-agent-cli economy.cpi --country united_states --transform yoy
 openbb-agent-cli economy.gdp.nominal --country china
-openbb-agent-cli economy.available_indicators
+openbb-agent-cli economy.available-indicators
 ```
 
 ## 参数速查
@@ -78,8 +78,10 @@ openbb-agent-cli economy.available_indicators
 | | `transform` / `frequency` / `harmonized` | `yoy` / `monthly` / `false` | |
 | `economy.gdp.nominal` | `country` | `china` | 中国走 AKShare，其余走 OECD |
 | | `frequency` / `units` / `price_base` | `quarter` / `level` / `current_prices` | OECD 参数 |
-| `economy.available_indicators` | `use_cache` | `true` | EconDB 目录缓存一周 |
-| `economy.calendar` | `start_date` / `end_date` | 当天 | 多源聚合 |
+| `economy.available-indicators` | `use_cache` | `true` | EconDB 目录缓存一周 |
+| `economy.calendar` | `start_date` / `end_date` | UTC 当天 | 闭区间，UTC 自然日；不传 `start_date` 时以 `end_date`（或今天）为当天 |
+| | `country` | `None` | ISO 代码或国家名（`US`、`cn`、`china`、`德国`）；省略覆盖全部地区——富途组合请求后按全部 12 个 `nation` 码分别核对并补入漏掉的事件；显式传入映射富途 `nation` 并按真实地区过滤（`KR`/`NZ`/`ES`/`CH` 等以富途繁体标签归一） |
+| | `source` | `auto` | `auto` = FMP ∪ 富途整行并集；`convexvalue` / `futunn` 单选：源未配置或所有请求均失败为 `QUERY_ERROR`，取得至少一页后发生故障则返回已取行 + `_meta.coverage` 缺口（源、日期段、页号、必要时地区） |
 
 ## 返回字段
 
@@ -89,14 +91,15 @@ openbb-agent-cli economy.available_indicators
 | `symbol` / `symbol_root` | 指标符号 / 根符号 |
 | `country` | 国家 |
 | `value` | 数值 |
-| `source` | 数据源：`akshare` / `oecd` / `econdb` |
+| `source` | 数据源：`akshare` / `oecd` / `econdb`；`economy.calendar` 为 `convexvalue`（FMP）或 `futunn`，每行字段全部来自该源 |
 | `consensus` / `previous` | 预测值 / 前值（如有） |
 
-`metadata` 带 `returned` / `filtered` / `source`，EconDB 分支还带 `provider_metadata`（各序列的单位、频率、数据集）。
+`metadata` 带 `returned` / `filtered` / `source`，EconDB 分支还带 `provider_metadata`（各序列的单位、频率、数据集）。`economy.calendar` 的分段/分页故障在 `metadata.coverage`（源、日期段、页号）和 `source_errors` 中，`currency` / `unit` / 真实 `0` / 待发布 `actual=null` 如实输出。
 
 ## 注意事项
 
 1. 中国宏观数据来自 AKShare（`akshare>=1.18.23`），更新频率取决于 AKShare 的更新周期。
 2. 国际宏观数据直接调用 OECD / EconDB 的 provider Fetcher，`openbb-oecd` 与 `openbb-econdb` 是库依赖。
 3. EconDB 用 `EmptyDataError` 表达的部分上游失败（例如 503）会表现为空结果（`records == []`），`api.describe("economy.indicators")["notes"]` 记录了这一边界。
-4. `economy.available_indicators` 在 EconDB 请求失败时返回静态中国目录，失败记录在 `metadata["source_errors"]`。
+4. `economy.available-indicators` 在 EconDB 请求失败时返回静态中国目录，失败记录在 `metadata["source_errors"]`。
+5. 财经日历的 FMP 侧保留讲话、假日与待发布事件，按 UTC 分钟与富途做保守去重（翻译不同各留一行）；富途标题为繁体中文（`clientLang=1`）。

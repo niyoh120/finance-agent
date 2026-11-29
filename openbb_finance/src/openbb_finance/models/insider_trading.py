@@ -60,7 +60,7 @@ class FinanceInsiderTradingData(InsiderTradingData):
     form_type: str | None = Field(default=None)
 
 
-@command("stocks.insider_trading", "内部人交易（ConvexValue/FMP），按 filing_date 降序")
+@command("stocks.insider-trading", "内部人交易（ConvexValue/FMP），按 filing_date 降序")
 class FinanceInsiderTradingFetcher(Fetcher[FinanceInsiderTradingQueryParams, list[FinanceInsiderTradingData]]):
     """Fetcher for ConvexValue/FMP insider trades."""
 

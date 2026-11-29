@@ -700,14 +700,14 @@ async def test_available_indicators_cache_hit_verdict_matches_the_network_verdic
     monkeypatch.setattr(aiohttp.ClientSession, "_request", request)
     static = {"GDP", "GDP_YOY", "CPI", "CPI_YOY", "PPI", "PMI"}
     for attempt in (1, 2):  # the second call is served from the provider's SQLite cache
-        result = api.fetch("economy.available_indicators", use_cache=True)
+        result = api.fetch("economy.available-indicators", use_cache=True)
         assert {r.symbol for r in result.records} == static and "source_errors" not in result.metadata, attempt
     assert network["n"] == 1  # the second call was answered from the provider's SQLite cache
 
     # A 5xx whose body parses as the full catalogue is refused on the network path (a 5xx is never
     # stored, so the provider's cache cannot serve it later either).
     answer.update(status=503, body=_ECONDB_CSV, content_type="text/csv")
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert "RGDPUS" not in {r.symbol for r in result.records}
     assert result.metadata["source_errors"][0]["source"] == "econdb"
     assert network["n"] == 2
@@ -838,7 +838,7 @@ async def test_available_indicators_accepts_the_official_catalogue_format(monkey
         + "2000-01-01,2022-01-01,2023\n"
     )
     _stub_aiohttp(monkeypatch, lambda method, url: (200, None, official))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert "source_errors" not in result.metadata
     econdb_rows = [r for r in result.records if r.symbol in {"GDPCN", "PRCCN"}]
     assert [r.symbol for r in econdb_rows] == ["GDPCN", "PRCCN"]  # the real provider's rows, as-is
@@ -869,17 +869,17 @@ async def test_available_indicators_default_cache_recovers_after_a_malformed_res
     for malformed in (two_rows + '"unterminated,row\n', "<html>Transient error</html>"):
         shutil.rmtree(cache_root, ignore_errors=True)  # a fresh provider cache per scenario
         answer["body"] = malformed
-        first = api.fetch("economy.available_indicators")
-        again = api.fetch("economy.available_indicators")
+        first = api.fetch("economy.available-indicators")
+        again = api.fetch("economy.available-indicators")
         assert [e["source"] for e in first.metadata["source_errors"]] == ["econdb"], malformed[:20]
         assert [e["source"] for e in again.metadata["source_errors"]] == ["econdb"], malformed[:20]
         answer["body"] = two_rows  # upstream recovers
-        recovered = api.fetch("economy.available_indicators")
+        recovered = api.fetch("economy.available-indicators")
         assert "source_errors" not in recovered.metadata and {"RGDPUS", "CPIUS"} <= {
             r.symbol for r in recovered.records
         }
         answer["body"] = official_header  # valid empty stays a valid empty on the hit
-        assert "source_errors" not in api.fetch("economy.available_indicators").metadata
+        assert "source_errors" not in api.fetch("economy.available-indicators").metadata
 
 
 async def test_available_indicators_blank_lines_are_tolerated_like_pandas(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -915,7 +915,7 @@ async def test_available_indicators_blank_lines_are_tolerated_like_pandas(monkey
     for body, expected in cases.items():
         shutil.rmtree(cache_root, ignore_errors=True)
         answer["body"] = body
-        result = api.fetch("economy.available_indicators", use_cache=False)
+        result = api.fetch("economy.available-indicators", use_cache=False)
         if expected is None:
             assert "source_errors" not in result.metadata, body
         elif expected == "econdb":
@@ -950,11 +950,11 @@ async def test_available_indicators_bad_cache_entry_is_evicted_by_the_requested_
     # but pandas infers an integer column and the provider's ``.str`` filter fails on it.
     header, first_row, _ = _ECONDB_CSV.splitlines()
     answer["body"] = header + "\n" + first_row.replace("RGDPUS", "123", 1) + "\n"
-    first = api.fetch("economy.available_indicators")
+    first = api.fetch("economy.available-indicators")
     assert [e["source"] for e in first.metadata["source_errors"]] == ["econdb"]  # provider's pandas fails
     answer["body"] = _ECONDB_CSV  # upstream recovers
     network = seen["n"]
-    recovered = api.fetch("economy.available_indicators")
+    recovered = api.fetch("economy.available-indicators")
     assert "source_errors" not in recovered.metadata and {"RGDPUS", "CPIUS"} <= {r.symbol for r in recovered.records}
     assert seen["n"] == network + 1  # the stale entry was evicted: one fresh request, not a replay
 
@@ -1006,7 +1006,7 @@ async def test_available_indicators_csv_semantics_match_the_provider_row_by_row(
             provider = "ok"
         except Exception:  # noqa: BLE001 — the point is that the provider fails on this body
             provider = "econdb"
-        result = api.fetch("economy.available_indicators", use_cache=False)
+        result = api.fetch("economy.available-indicators", use_cache=False)
         sources = [e["source"] for e in result.metadata.get("source_errors", [])]
         assert (sources == []) if expected == "ok" else (sources == ["econdb"]), (label, sources)
         assert (provider == "ok") if expected == "ok" else (provider == "econdb"), (label, provider)
@@ -1036,20 +1036,20 @@ async def test_available_indicators_quoted_blank_record_and_cr_separators_follow
     for quoted in ('" "', '" \t "'):
         shutil.rmtree(cache_root, ignore_errors=True)  # a fresh provider cache per scenario
         answer["body"] = f"{header}\n{first}\n{quoted}\n"
-        result = api.fetch("economy.available_indicators")
+        result = api.fetch("economy.available-indicators")
         assert [e["source"] for e in result.metadata["source_errors"]] == ["econdb"], quoted
         answer["body"] = _ECONDB_CSV
-        recovered = api.fetch("economy.available_indicators")
+        recovered = api.fetch("economy.available-indicators")
         assert "source_errors" not in recovered.metadata and {"RGDPUS", "CPIUS"} <= {
             r.symbol for r in recovered.records
         }
     # Unquoted blank record after the header: the valid empty response, no error.
     answer["body"] = f"{header}\n \t \n"
-    assert "source_errors" not in api.fetch("economy.available_indicators", use_cache=False).metadata
+    assert "source_errors" not in api.fetch("economy.available-indicators", use_cache=False).metadata
     # CR and CRLF record separators: read like pandas.
     for separator in ("\r", "\r\n"):
         answer["body"] = separator.join((header, first, second)) + separator
-        result = api.fetch("economy.available_indicators", use_cache=False)
+        result = api.fetch("economy.available-indicators", use_cache=False)
         assert "source_errors" not in result.metadata and {"RGDPUS", "CPIUS"} <= {r.symbol for r in result.records}, (
             repr(separator)
         )
@@ -1073,10 +1073,10 @@ async def test_available_indicators_empty_field_record_is_a_failure_and_does_not
     monkeypatch.setattr(aiohttp.ClientSession, "_request", request)
     header, first_row, _ = _ECONDB_CSV.splitlines()
     answer["body"] = header + "\n" + "," * 11 + "\n"
-    first = api.fetch("economy.available_indicators")
+    first = api.fetch("economy.available-indicators")
     assert [e["source"] for e in first.metadata["source_errors"]] == ["econdb"]
     answer["body"] = _ECONDB_CSV  # upstream recovers
-    recovered = api.fetch("economy.available_indicators")
+    recovered = api.fetch("economy.available-indicators")
     assert "source_errors" not in recovered.metadata and {"RGDPUS", "CPIUS"} <= {r.symbol for r in recovered.records}
     assert seen["n"] == 2  # one failed request, one fresh request after the eviction
     assert econdb_helpers  # module referenced
@@ -1100,11 +1100,11 @@ async def test_available_indicators_unusable_cache_dir_still_returns_the_static_
     not_a_dir = pathlib.Path(econdb_helpers.get_user_cache_directory()) / "cache-is-a-file"
     not_a_dir.touch()
     monkeypatch.setattr(econdb_helpers, "get_user_cache_directory", lambda: str(not_a_dir))
-    result = api.fetch("economy.available_indicators")
+    result = api.fetch("economy.available-indicators")
     assert {"GDP", "CPI"} <= {r.symbol for r in result.records}
     assert [e["source"] for e in result.metadata["source_errors"]] == ["econdb"]
     assert seen["n"] == 0  # the provider failed before any exchange
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert "source_errors" not in result.metadata and {"RGDPUS", "CPIUS"} <= {r.symbol for r in result.records}
 
 
@@ -1114,13 +1114,13 @@ async def test_provider_empty_data_is_success(monkeypatch: pytest.MonkeyPatch) -
     A document with a *wrong* header (not the catalogue's columns) is a failed request: rejected at
     the HTTP layer before the provider parses it, static catalogue + one source error."""
     _stub_aiohttp(monkeypatch, lambda method, url: (200, None, _ECONDB_CSV.splitlines()[0] + "\n"))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert {"GDP", "CPI"} <= {r.symbol for r in result.records}
     assert "source_errors" not in result.metadata
 
     for wrong_body in ("short_ticker,entity,iso\n", "foo,bar\n", "<html>Temporary error, retry</html>"):
         _stub_aiohttp(monkeypatch, lambda method, url, body=wrong_body: (200, None, body))
-        result = api.fetch("economy.available_indicators", use_cache=False)
+        result = api.fetch("economy.available-indicators", use_cache=False)
         assert {"GDP", "CPI"} <= {r.symbol for r in result.records}
         assert [e["source"] for e in result.metadata["source_errors"]] == ["econdb"], wrong_body
 
@@ -1128,7 +1128,7 @@ async def test_provider_empty_data_is_success(monkeypatch: pytest.MonkeyPatch) -
 async def test_available_indicators_catalog_runs_real_econdb_provider(monkeypatch: pytest.MonkeyPatch) -> None:
     """Real download_indicators (CSV parse, OECD filtering) + real EconDB transform; only the HTTP body is fake."""
     _stub_aiohttp(monkeypatch, lambda method, url: (200, None, _ECONDB_CSV))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     symbols = {r.symbol for r in result.records}
     assert {"GDP", "GDP_YOY", "CPI", "CPI_YOY", "PPI", "PMI"} <= symbols
     assert "RGDPUS" in symbols
@@ -1140,7 +1140,7 @@ async def test_available_indicators_econdb_failure_falls_back_to_static(monkeypa
     # request on the fallback route: the static catalogue is returned and source_errors lists EconDB.
     # (One data row with an unparseable column layout -> the real provider's parsing fails.)
     _stub_aiohttp(monkeypatch, lambda method, url: (200, None, _ECONDB_CSV + '"unparseable,row\n', ""))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert {r.symbol for r in result.records} == {"GDP", "GDP_YOY", "CPI", "CPI_YOY", "PPI", "PMI"}
     assert result.metadata["source_errors"][0]["source"] == "econdb"
     assert "catalogue" in result.metadata
@@ -1163,14 +1163,14 @@ async def test_available_indicators_header_only_csv_is_a_valid_empty_response(mo
     # A provider cache hit still goes through ``ClientSession._request`` (the stored body is replayed),
     # so the same evidence-based verdict applies; with the transport stubbed both call styles must agree.
     for use_cache in (False, True):
-        result = api.fetch("economy.available_indicators", use_cache=use_cache)
+        result = api.fetch("economy.available-indicators", use_cache=use_cache)
         assert {r.symbol for r in result.records} == static and "source_errors" not in result.metadata
     # Single-line HTML (not a CSV with a header) and a 503 with a parseable CSV are failures.
     _stub_aiohttp(monkeypatch, lambda method, url: (200, None, "<html>oops</html>", ""))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert "source_errors" in result.metadata and result.metadata["source_errors"][0]["source"] == "econdb"
     _stub_aiohttp(monkeypatch, lambda method, url: (503, None, _ECONDB_CSV, "Service Unavailable"))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert "RGDPUS" not in {r.symbol for r in result.records}
     assert result.metadata["source_errors"][0]["source"] == "econdb"
 
@@ -1180,7 +1180,7 @@ async def test_available_indicators_econdb_503_is_the_documented_empty_boundary(
 ) -> None:
     """Plan §3 known boundary: an upstream 503 that the provider reports as EmptyDataError is an empty success."""
     _stub_aiohttp(monkeypatch, lambda method, url: (503, None, "", "Service Unavailable"))
-    result = api.fetch("economy.available_indicators", use_cache=False)
+    result = api.fetch("economy.available-indicators", use_cache=False)
     assert {r.symbol for r in result.records} == {"GDP", "GDP_YOY", "CPI", "CPI_YOY", "PPI", "PMI"}
     assert "econdb" not in {r.source for r in result.records}
     assert "source_errors" not in result.metadata

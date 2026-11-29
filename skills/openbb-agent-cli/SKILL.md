@@ -1,6 +1,6 @@
 ---
 name: openbb-agent-cli
-description: 使用 openbb-agent-cli 或 openbb_finance 库获取金融数据。支持股票历史价格、行情报价、搜索、筛选（3500+ 字段高级过滤和自定义返回字段）、指数、ETF、期货（主连/月份合约）、经济日历、宏观数据（中国 AKShare，国际 OECD/EconDB）、技术指标、新闻、期权链/筛选/历史K线/自由SQL、财报三表/财务比率/分析师预测/内部人交易/参议院交易/SEC文件、ETF持仓与行业权重、批量查询。当用户需要查询股票价格、筛选股票、获取市场数据、查看宏观数据、计算技术指标、查看期权数据、获取财报/分析师预测、一次聚合多个金融查询时使用此 skill。
+description: 使用 openbb-agent-cli 或 openbb_finance 库获取金融数据。支持股票历史价格、行情报价、搜索、筛选（3500+ 字段高级过滤和自定义返回字段）、指数、ETF、期货（主连/月份合约）、财经日历（FMP ∪ 富途）、财报日历（美股 FMP / 中港富途）、宏观数据（中国 AKShare，国际 OECD/EconDB）、技术指标、新闻（Finnhub/FMP/富途并集，可追溯单一来源）、期权链/筛选/历史K线/自由SQL、财报三表/财务比率/分析师预测/内部人交易/参议院交易/SEC文件、ETF持仓与行业权重、批量查询。当用户需要查询股票价格、筛选股票、获取市场数据、查看宏观数据、计算技术指标、查看期权数据、获取财报/分析师预测、一次聚合多个金融查询时使用此 skill。
 ---
 
 # OpenBB Agent CLI / openbb_finance
@@ -63,7 +63,8 @@ except QueryError as exc:
 
 - 空结果是成功：`results` 为空数组，退出码 0。
 - 错误信息是脱敏摘要：URL 去掉 query string / userinfo，配置中的凭据替换为 `***`，不输出 traceback。库里原始异常在 `exc.__cause__`。
-- 失败的请求源出现在 `_meta.source_errors`（`[{source, category, message}]`）。单源路由失败直接报错；多源回退路由任一源有数据就返回，全部失败返回空；有兜底数据的路由（`index.available`、期权链 CV 补字段、`economy.available_indicators`）返回兜底数据。请求前被跳过的源（未启用、无对应能力）不出现。
+- 失败的请求源出现在 `_meta.source_errors`（`[{source, category, message}]`）。单源路由失败直接报错；多源回退路由任一源有数据就返回，全部失败返回空；有兜底数据的路由（`index.available`、期权链 CV 补字段、`economy.available-indicators`）返回兜底数据。请求前被跳过的源（未启用、无对应能力）不出现。
+- 新闻与日历命令的分段/分页故障另在 `_meta.coverage` 里定位到日期段与页号（见「新闻与日历」）。
 
 ## 命令概览
 
@@ -79,19 +80,20 @@ except QueryError as exc:
 | `index.available` / `index.search` / `index.price.historical` / `index.snapshots` | 指数 |
 | `etf.historical` / `etf.search` / `etf.holdings` / `etf.sectors` | ETF |
 | `futures.price.historical` / `futures.price.quote` / `futures.search` | 期货 |
-| `economy.calendar` / `economy.indicators` / `economy.cpi` / `economy.gdp.nominal` / `economy.available_indicators` | 宏观 |
+| `economy.calendar` / `economy.indicators` / `economy.cpi` / `economy.gdp.nominal` / `economy.available-indicators` | 宏观（`economy.calendar` 为 FMP ∪ 富途并集，可选 `country`、`source`） |
 | `technical.indicators` | 技术指标 |
-| `news.company` / `news.world` | 新闻（多源聚合） |
+| `news.company` / `news.world` | 新闻（整行并集，每行单一 `source`；见「新闻与日历」） |
+| `stocks.earnings-calendar` | 财报日历（`market=us` FMP 按挂牌地筛选；`hk`/`cn` 富途） |
 | `derivatives.options.chain` | 期权链（Schwab 唯一合约源 + CV 补空字段） |
 | `derivatives.options.screener` / `.query` / `.historical` / `.daily` | 期权（ConvexValue） |
-| `stocks.fundamental.income/balance/cash/ratios`、`stocks.estimates`、`stocks.insider_trading`、`stocks.filings`、`government.trades` | 基本面 / FMP |
+| `stocks.fundamental.income/balance/cash/ratios`、`stocks.estimates`、`stocks.insider-trading`、`stocks.filings`、`government.trades` | 基本面 / FMP |
 | `batch` | 批量查询（仅 CLI） |
 
 ## 关键行为与默认值
 
 - `index.snapshots` 默认 `region=us`；`economy.cpi` 默认 `united_states` / `yoy`；`economy.gdp.nominal` 默认 `china`；`economy.indicators` 的 `country` 默认 `None`。
 - `equity.screener` 默认 `limit=150`，`derivatives.options.screener` 默认 `limit=50`（服务端）。
-- 列表类命令（fundamental/estimates/insider/government/filings/news/holdings）默认 `limit=None`：不向上游传限额，本地也不截断。`etf.holdings` 从不向上游传 limit；只传 `limit` 按排序后取前 N，`sort_by=None` 时按上游原始顺序取前 N。
+- 列表类命令（fundamental/estimates/insider/government/filings/holdings）默认 `limit=None`：不向上游传限额，本地也不截断。**新闻与日历四条命令是强制分页**：`limit` 永远有值（省略即默认，`None` 也按默认处理，不能取消上限），超过硬上限报 `PARAMETER_ERROR`；`offset` 从 0 起，返回的 `_meta.page = {offset, limit, returned, total, has_more}`，`has_more=true` 时用 `offset += limit` 继续翻页。库只拉当前页需要的上游数据（新闻在单源路由时按 `offset+limit` 条窗口内去重行停止翻页，多源时读到链尾或请求预算为止；财报/财经日历按日期顺序拉段，够了就跳过后续段并在 `coverage` 标 `skipped: paging`）。`etf.holdings` 从不向上游传 limit；只传 `limit` 按排序后取前 N，`sort_by=None` 时按上游原始顺序取前 N。
 - 期权链默认 `atm=20`、`limit=50`、按 `open_interest` 降序；`limit=0` 返回全部过滤后合约。
 - 历史行情盘中最后一根未收盘 bar 的标记在 `_meta.last_bar_partial`。
 - `derivatives.options.query` 每个结果行一条动态列记录，计数在 `_meta`，空字符串原样保留；`derivatives.options.screener` 的 `row_count`/`truncated` 在 `_meta`。
@@ -117,10 +119,12 @@ except QueryError as exc:
 
 ## Setup
 
-- `CV_API_KEY`：ConvexValue（期权链补字段、期权筛选/SQL/历史/单日、FMP 基本面）。
+- `CV_API_KEY`：ConvexValue（期权链补字段、期权筛选/SQL/历史/单日、FMP 基本面、FMP 新闻、FMP 财经日历、美股财报日历）。
 - `SCHWAB_API_BASE_URL` / `SCHWAB_API_KEY`：schwab-api 服务，`derivatives.options.chain` 必需；美股行情/报价优先源。
 - `TDX_API_BASE_URL` / `TDX_API_KEY`：tdx-api 服务，A 股/港股/期货主源。
-- `TICKFLOW_API_KEY`、`FINNHUB_API_KEY`：可选。
+- `FINNHUB_API_KEY`：`news.company`（美股）与 `news.world` 的 Finnhub 源；未配置时该源自动跳过，其余源照常。
+- `TICKFLOW_API_KEY`：可选。
+- 富途财经日历/财报日历/新闻为公开网页接口，无需密钥。
 - 数据源配置文件：`openbb_finance.toml`（示例 `openbb_finance/openbb_finance.toml.example`）。
 
 ## batch
@@ -209,8 +213,6 @@ GROUP BY contract_type, strike_price ORDER BY oi DESC LIMIT 20
 - **日统计**：open_interest, day_volume, day_open, day_high, day_low, day_close, day_change, day_change_percent, day_vwap, day_previous_close, day_last_updated
 - **系统**：fetched_at
 
-## 索引符号规则
-
 ## 字段参考
 
 TradingView StockField 全量目录（随 tvscreener 版本生成）见 [references/fields.md](references/fields.md)；运行时用 `openbb-agent-cli equity.screener.fields --search <关键词>` 模糊查找，`--all` 穷举。
@@ -218,6 +220,59 @@ TradingView StockField 全量目录（随 tvscreener 版本生成）见 [referen
 ## 索引符号规则
 
 CN 指数必须带交易所后缀（`000300.XSHG`、`399006.XSHE`）；美股指数别名 `SPX`、`DJI`、`IXIC`、`NDX`；HK：`HSI`、`HSCEI`、`HSTECH`。期货 symbol 为 `<品种码>.<交易所短码>`（如 `rb.SHFE`、`GC.COMEX`、`AU.SGE`），`--expiration YYYY-MM` 指定月份合约。
+
+## 新闻与日历
+
+新闻和财经日历是**整行并集**：每一行的全部字段来自同一个数据源，`source` 列说明数据供应商（`finnhub` / `convexvalue` / `futunn`），`publisher` 是文章的出版方（路透、彭博……），两者互不替代。去重只在强匹配时发生，疑似重复各自保留。财报日历每个市场只有一家来源。
+
+| 命令 | 数据路由 | 匹配与去重 | 关键约定 |
+|---|---|---|---|
+| `news.company` | 美股：Finnhub `company-news` + FMP `news/stock`（经 ConvexValue）；港股/A 股：富途按**纯数字代码**搜索（`00700.HK` 发 `00700`，`000001.XSHE` 发 `000001`）；省略 `symbol`：FMP `news/stock-latest` 全市场股票新闻 | `_meta.match`：`symbol` = 供应商给文章加了证券标签；`keyword` = 关键词命中（可能含行业综述/ETF，富途回显的查询代码已从 `symbols` 剔除）；`market_feed` = 全市场信息流 | 同一 UTC 发布日 + 归一化**完整标题**相同才去重（URL 在这里不作身份：同一链接可承载不同文章）；保留 Finnhub 整行，其次 FMP，最后富途。标题同前缀不同内容各留一行；数字之间的分隔有含义（`1.2%` ≠ `12%`） |
+| `news.world` | Finnhub `general` + FMP `news/general-latest` + 富途中文快讯 | 同一有效 `http(s)` URL 去重（`www`、追踪参数、片段忽略）；无有效 URL 各留（标题是各源翻译，不作身份） | 标题按各源语言，不做标题匹配 |
+| `economy.calendar` | `source=auto`：FMP `economic-calendar` ∪ 富途 `tabs=4`；也可 `convexvalue` / `futunn` 单选 | 同一 UTC 分钟 + 标准地区码 + 归一化完整指标名去重，保留 FMP 整行；翻译不同各留一行；仅有日期的行不参与分钟匹配 | `country` 可省略；显式国家先归一为代码再映射富途 `nation`（US→5、CN→1），按返回的**真实地区**过滤（富途一组返回 CN/HK/TW） |
+| `stocks.earnings-calendar` | `market=us`：FMP `earnings-calendar`，按**挂牌地**识别美股（`available-exchanges` 的 `countryCode`/`symbolSuffix` + `profile.exchange`）；`hk`/`cn`：富途 `tabs=1`（`marketList` 2/4） | 以供应商的**报告日**筛选；按报告日升序、同日按标准代码稳定排序 | 美股保留美国挂牌 ADR，排除 `GRG.L`/`0700.HK`；类别股别名 `BRK.B` ↔ FMP `BRK-B`；中港代码保留前导零与后缀 |
+
+### 日期、分页与空值
+
+- 日期都是 **UTC 自然日、闭区间**，今天以 UTC 定日；各命令的默认值不同：
+  - `news.company` 指定 `symbol`：省略 `start_date` = 以 `end_date`（或 UTC 今天）为终点的**近一周**；只给开始日查至今天。
+  - `news.company` 省略 `symbol`、`news.world`：上游是当前快照。**不给任何日期**时直接返回供应商最新页的全部记录（实网最新页 250 条里有 183/248 条属于前一个 UTC 日，按“今天”过滤会得到空结果）；只给历史结束日 D 时按 D 当天的完整 UTC 自然日查询（FMP latest 同时发送覆盖该窗口的美东 `from/to`，冬季为 D−1 与 D）。
+  - `economy.calendar`：默认 **UTC 当天**；只传一端查该日。
+  - `stocks.earnings-calendar`：不传日期查当天，只传一端查该日，两端则包含两端。
+- 显式 `start_date=null`、省略、CLI 默认参数、batch `limit: null` 在三个入口产生**相同的上游边界**；逆序区间、非法 `market`/`source`、非法 `limit` 在请求前报 `PARAMETER_ERROR`。
+- 强制分页的默认值与硬上限：`news.company` / `news.world` 100 / 500；`economy.calendar` 500 / 2000；`stocks.earnings-calendar` 200 / 1000。`limit` 和 `offset` 都必须是整数（布尔值在请求前报 `PARAMETER_ERROR`），`limit` 不能超过硬上限、`None` 不再表示"全部"，`offset` 不超过硬上限。`_meta.page.total` 在上游被分页截断时为 `null`（未读完就无法知道总量），此时以 `has_more` 为准。
+- 单次调用的上游请求预算：无论日期跨度、`offset` 或排序键，一次调用最多发 400 次上游分页请求。超出时停止读取、返回已读行并在 `coverage` 标 `truncated: request budget exhausted`（可辨识的部分结果）。预算只按**能进入结果**的行计：`symbol`/`country`/UTC 窗口过滤在计数之前执行，无日期行（排在尾部）不计入；富途财报段内不按行数截断（上游顺序与最终排序键不同），只受请求预算约束。新闻的按行早停只在**单源**路由时启用（多源去重会把行塌陷到高优先级源的时间戳上并重排，行边界无法证明稳定），多源时读到链尾或请求预算为止。预算计入传输层重试与挂牌地/资料查询；`has_more` 只指向校验器接受的 `offset`（截断到上限时 `has_more=false`）。
+- `sort_by=symbol`（财报）需要全量排序，库会读完整个日期窗口再切页——这类查询不能省上游请求；按日期排序时才会提前停止。
+- 分页范围：**FMP 新闻**按发布时间倒序从 `page=0` 续页，单窗触及页号上限或游标停滞且下界未覆盖时按预算缩窗续取（请求失败不缩窗），缩窗覆盖全部日期即为 `complete`，最终未取到的日期才写入 `_meta.coverage`。**富途财经日历**省略 `country` 时组合结果按地区（`nation` 码）分别拉取核对，补入组合链漏掉的地区事件；地区链失败记为含地区名的缺口。**FMP 财经日历**按 ≤7 天分段，该端点不分页（每个 `page` 返回同样内容），**相邻重复页即末页**。**FMP 财报日历**按 ≤7 天分段，从 `page=0` 翻到**空页**（非空短页继续）；相邻重复页不是末页——链停止并写入缺口，后面的记录未取。**富途**沿 `seqMark` 读到 `hasMore=0`，按事件 ID 去除跨页重复；游标是 `YYYYMMDD-偏移`（每页固定 20 行，上游不接受页大小参数），首页给出 `total` 后其余页**并发**读取（6 路），美股财报的 `profile.exchange` 挂牌地核验同样并发、每个代码只查一次。富途财报日历按 ≤7 天分段请求（更长窗口上游静默截断：整个 10 月只回 29 条，分段后 1058 条）。
+- 空值：可选字段缺失为 `null`；真实的 `0`、`false`、空串保留；待发布的财经事件 `actual` 为 `null`。富途 `pub_type` 只保留原码。
+
+### 单源零成功与部分成功的区别
+
+- 并集命令（`news.*`、`economy.calendar` 的 `auto`）：某源全部请求失败 → 保留健康源的行，`_meta.source_errors` 列出失败源；所有源都失败 → 空结果 + 逐源错误，仍是成功（退出码 0）。
+- 单选源（`economy.calendar` 的 `source=`、按市场的 `stocks.earnings-calendar`）：至少一页/一段有效应答后发生故障 → 返回已取行 + 脱敏 `source_errors` + `_meta.coverage`（源、日期段、页号）；所有请求均失败或源未配置 → `QUERY_ERROR`。只有合法空应答且覆盖完整 → 成功返回空。
+- 定位缺口：看 `_meta.coverage[].gaps[].scope`（如 `2026-06-08..2026-06-14/page 0`、`2026-06-15..2026-06-21` 表示该段因前段 429 被跳过）；`status` 为 `partial`/`failed`。401/402/429 与首页持续 502/503 会停止该源后续请求，不派生缩窗。
+
+### 示例
+
+```bash
+# 美股个股新闻：Finnhub + FMP 并集，最新在前
+openbb-agent-cli news.company --symbol AAPL --start-date 2026-11-20 --end-date 2026-11-27 --limit 40
+# 港股：富途关键词搜索（发 00700），返回中文报道，match=keyword
+openbb-agent-cli news.company --symbol 00700.HK
+# 全市场股票新闻（省略 symbol），match=market_feed
+openbb-agent-cli news.company --end-date 2026-11-27 --limit 20
+# 全球新闻三源并集
+openbb-agent-cli news.world --limit 30
+# 财经日历：并集 + 国家过滤；单源；指定区间
+openbb-agent-cli economy.calendar --country cn --start-date 2026-11-20 --end-date 2026-11-20
+openbb-agent-cli economy.calendar --source futunn --start-date 2026-11-16 --end-date 2026-11-22
+# 财报日历：美股（BRK.B 识别 FMP BRK-B）、港股、A 股
+openbb-agent-cli stocks.earnings-calendar --market us --symbol BRK.B --start-date 2026-05-01 --end-date 2026-05-02
+openbb-agent-cli stocks.earnings-calendar --market hk --start-date 2026-11-20 --end-date 2026-11-20
+openbb-agent-cli stocks.earnings-calendar --market cn --start-date 2026-10-30 --limit 500
+```
+
+美股挂牌地规则的覆盖边界：裸代码（`AAPL`、美国挂牌 ADR 如 `BABA`）按 FMP 美股惯例视为美股；带点/横杠的代码先查 `available-exchanges` 目录——后缀属于境外交易所（`.L`、`.PR`）即排除，其余（含类别股 `BRK-B`、`BRK.A` 和无法凭形状判断的代码）都在同一 FMP 来源核对 `profile.exchange`，核验失败或指向境外则不作美股输出，并写入 `_meta.coverage`（`profile/<symbol>` 或 `available-exchanges`）。输入/输出统一用 `BRK.B` 别名。
 
 ## 选择指南
 
@@ -227,7 +282,10 @@ CN 指数必须带交易所后缀（`000300.XSHG`、`399006.XSHE`）；美股指
 | 跨标的多字段筛选 | `derivatives.options.screener` |
 | 跨合约聚合（GEX/PCR/Max Pain） | `derivatives.options.query` |
 | 单合约历史 K 线 / 单日 OHLCV | `derivatives.options.historical` / `derivatives.options.daily` |
+| 财报日历（哪个市场、哪家、哪天发财报） | `stocks.earnings-calendar`（`--market us/hk/cn`） |
+| 个股新闻 / 全球新闻 | `news.company`（`--symbol`，中港用数字代码）/ `news.world` |
+| 财经日历（数据发布、讲话、假日） | `economy.calendar`（`--country`、`--source`） |
 | 财报分析 / 估值 | `stocks.fundamental.*` / `stocks.fundamental.ratios` + `stocks.estimates` |
-| 内部人异动 / 政治交易信号 / 监管文件 | `stocks.insider_trading` / `government.trades` / `stocks.filings` |
+| 内部人异动 / 政治交易信号 / 监管文件 | `stocks.insider-trading` / `government.trades` / `stocks.filings` |
 | ETF 持仓变动 | `etf.holdings` + `etf.sectors` |
 | 期货主连/月份合约历史 / 实时行情 / 合约搜索 | `futures.price.historical` / `futures.price.quote` / `futures.search` |
