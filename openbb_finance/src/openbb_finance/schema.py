@@ -29,9 +29,16 @@ _SIMPLE_NAMES: dict[type, str] = {
 
 
 def type_name(annotation: Any) -> str:
-    """Human-readable, stable rendering of a field annotation."""
+    """Human-readable, stable rendering of a field annotation.
+
+    ``Annotated[T, ...]`` (OpenBB's ``ForceInt``, ``NonNegativeFloat``...) renders as its inner type ``T``:
+    the validator metadata is not a type for the caller.
+    """
     if annotation is None or annotation is type(None):
         return "null"
+    if typing.get_origin(annotation) is typing.Annotated:
+        args = typing.get_args(annotation)
+        return type_name(args[0]) if args else "any"
     origin = typing.get_origin(annotation)
     if origin is typing.Literal:
         return " | ".join(repr(arg) for arg in typing.get_args(annotation))

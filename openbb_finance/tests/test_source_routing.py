@@ -32,7 +32,7 @@ class FakeSource:
 async def test_equity_search_routes_tdx_before_tickflow():
     class FakeRegistry:
         def ordered_by_names(self, names):
-            assert names == ["schwab", "tdx", "tickflow", "eastmoney", "akshare"]
+            assert names == ["schwab", "tdx", "tickflow", "eastmoney", "akshare", "convexvalue"]  # CV last
             return [FakeSource(name) for name in names[1:]]  # schwab unregistered in this fixture
 
     query = FinanceEquitySearchFetcher.transform_query({"query": "茅台"})

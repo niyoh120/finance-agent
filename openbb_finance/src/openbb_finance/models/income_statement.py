@@ -22,11 +22,16 @@ from openbb_core.provider.standard_models.income_statement import (
 from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
-from openbb_finance.collector import SourceCollector
 from openbb_finance.commands import command
+from openbb_finance.models._coverage import SourceCoverage, extracted_page, extraction_metadata
 from openbb_finance.models._cv_list import finalize_list
-from openbb_finance.models._list_query import LIMIT_DESCRIPTION, SORT_BY_DESCRIPTION, SORT_DIR_DESCRIPTION
-from openbb_finance.sources import convexvalue as cv
+from openbb_finance.models._fmp import cv_rows_snapshot
+from openbb_finance.models._list_query import (
+    LIMIT_DESCRIPTION,
+    SINGLE_ENTITY_OFFSET_FIELD,
+    SORT_BY_DESCRIPTION,
+    SORT_DIR_DESCRIPTION,
+)
 
 
 class FinanceIncomeStatementQueryParams(QueryParams):
@@ -35,6 +40,7 @@ class FinanceIncomeStatementQueryParams(QueryParams):
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter", "ttm"] = Field(default="annual")
     limit: int | None = Field(default=None, ge=1, description=LIMIT_DESCRIPTION)
+    offset: int = Field(**SINGLE_ENTITY_OFFSET_FIELD)
     sort_by: Literal["period_ending", "fiscal_year", "filing_date"] = Field(
         default="period_ending", description=SORT_BY_DESCRIPTION
     )
@@ -115,7 +121,18 @@ class FinanceIncomeStatementData(IncomeStatementData):
     weighted_average_diluted_shares_outstanding: int | None = Field(default=None)
 
 
-@command("stocks.fundamental.income", "利润表（ConvexValue/FMP），按 period_ending 降序")
+def _ttm_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A TTM statement row -> the standard field names (the ``TTM`` suffix stripped inside the shape
+    check, so the standard model judges the normalized row); every stripped metric column must be a
+    number or null — a metric printed as text is a malformed row."""
+    from openbb_finance.models._fmp import StatementRow, strip_suffix_keep_case
+
+    out = strip_suffix_keep_case(row, "TTM")
+    StatementRow.model_validate(out)  # every metric finite; the standard model's aliases map the rest
+    return out
+
+
+@command("equity.fundamental.income", "利润表（ConvexValue/FMP），按 period_ending 降序")
 class FinanceIncomeStatementFetcher(Fetcher[FinanceIncomeStatementQueryParams, list[FinanceIncomeStatementData]]):
     """Fetcher for ConvexValue/FMP income statements."""
 
@@ -132,22 +149,21 @@ class FinanceIncomeStatementFetcher(Fetcher[FinanceIncomeStatementQueryParams, l
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        collector: SourceCollector | None = kwargs.get("collector")
         endpoint = "income-statement-ttm" if query.period == "ttm" else "income-statement"
-        try:
-            rows = await cv.fetch_fmp(
-                endpoint,
-                symbol=query.symbol,
-                period=None if query.period == "ttm" else query.period,
-                limit=query.limit,
-            )
-        except Exception as exc:
-            if collector is not None:
-                collector.record_error("convexvalue", exc)
-            raise
-        if collector is not None:
-            (collector.record_empty if not rows else collector.record_success)("convexvalue")
-        return rows
+        # Read through the snapshot path: the shared page check (identifying fields, types against the
+        # standard model) runs per row, a mixed page keeps its valid rows and names its gap, and the
+        # coverage is mirrored onto the collector once.
+        coverage = SourceCoverage("convexvalue")
+        rows = await cv_rows_snapshot(
+            endpoint,
+            kwargs.get("collector"),
+            _ttm_row if query.period == "ttm" else (lambda r: r),
+            coverage=coverage,
+            symbol=query.symbol,
+            period=None if query.period == "ttm" else query.period,
+            limit=query.limit,
+        )
+        return extracted_page(rows, None, coverage, collector=kwargs.get("collector"))
 
     @staticmethod
     def transform_data(
@@ -157,6 +173,8 @@ class FinanceIncomeStatementFetcher(Fetcher[FinanceIncomeStatementQueryParams, l
     ) -> AnnotatedResult[list[FinanceIncomeStatementData]]:
         del kwargs
         # Validate first so sort_by resolves aliases (period_ending comes from the HTTP row's ``date``).
-        return finalize_list(
+        result = finalize_list(
             data, FinanceIncomeStatementData, sort_by=query.sort_by, sort_dir=query.sort_dir, limit=query.limit
         )
+        extraction_metadata(data, into=result.metadata)
+        return result

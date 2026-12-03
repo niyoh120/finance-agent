@@ -21,7 +21,8 @@ a ``QueryError`` only for an explicitly single-source route.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -62,6 +63,46 @@ class RequestBudgetSpent(RuntimeError):
     """The command's request budget is spent: nothing was dispatched."""
 
 
+def ensure_cv_scope() -> None:
+    """Guarantee the running command has a wire-level budget and a stop flag (created on its first CV request).
+
+    Commands that page explicitly open :func:`cv_request_scope`; a command whose CV requests are
+    single shots or date segments (treasury rates, economic indicators, reference snapshots) would
+    otherwise dispatch without a bound. The scope is installed in the context of the first
+    requesting task, so every later request of the same command — retries and sibling segments
+    included — charges the same budget and reads the same stop flag. ``api.afetch`` resets it.
+    """
+    if ACTIVE_BUDGET.get() is None:
+        ACTIVE_BUDGET.set(RowBudget(need=None))
+    if ACTIVE_STOPPED.get() is None:
+        ACTIVE_STOPPED.set(StoppedFlag())
+
+
+def reset_cv_scope() -> None:
+    """Drop a scope installed by :func:`ensure_cv_scope` once the command returned."""
+    ACTIVE_BUDGET.set(None)
+    ACTIVE_STOPPED.set(None)
+
+
+@contextmanager
+def command_scope(need: int | None = None) -> Iterator[RowBudget]:
+    """One command invocation's shared budget + stop flag, at **any** entry point.
+
+    ``api.afetch`` opens this for every command (the business entry owns the scope). A bare-transport
+    caller (dashboard, scripts) that drives ``cv.fetch_fmp`` directly gets the same protection per
+    call: each ``fetch_fmp`` without an enclosing scope installs a one-request scope for itself, so
+    a 429 it suffers can never leak a stop flag into a later, unrelated call (review F18).
+    """
+    budget = RowBudget(need=need)
+    budget_token = ACTIVE_BUDGET.set(budget)
+    stopped_token = ACTIVE_STOPPED.set(StoppedFlag())
+    try:
+        yield budget
+    finally:
+        ACTIVE_STOPPED.reset(stopped_token)
+        ACTIVE_BUDGET.reset(budget_token)
+
+
 def charge_active() -> None:
     """Reserve one request from the running command's budget, or raise :class:`RequestBudgetSpent`.
 
@@ -90,6 +131,30 @@ class StoppedFlag:
 
     def __init__(self) -> None:
         self.stopped = False
+
+
+@contextmanager
+def cv_request_scope(need: int | None = None) -> Iterator[RowBudget | None]:
+    """Install the wire-level budget and the shared stop flag for one ConvexValue-backed command.
+
+    Every CV command runs inside this scope: ``cv._post`` charges each dispatch (retries included)
+    against the yielded budget and a 401/402/429 sets the stop flag every branch reads
+    before dispatching. When a command scope is **already** installed (``api.afetch`` opens one for
+    the whole invocation), this yields it unchanged: the command's auxiliary lookups and its main
+    requests share one budget, so a 1-lookup + 400-page read caps at 400 dispatches in total.
+    """
+    budget = ACTIVE_BUDGET.get()
+    if budget is not None:
+        yield budget  # an outer command scope owns the wire budget: auxiliary + main share it
+        return
+    budget = RowBudget(need=need)
+    budget_token = ACTIVE_BUDGET.set(budget)
+    stopped_token = ACTIVE_STOPPED.set(StoppedFlag())
+    try:
+        yield budget
+    finally:
+        ACTIVE_STOPPED.reset(stopped_token)
+        ACTIVE_BUDGET.reset(budget_token)
 
 
 #: Upper bound on upstream page requests a single command invocation may issue, whatever the
@@ -304,6 +369,16 @@ def earliest_instant(rows: list[dict[str, Any]]) -> datetime | None:
     return best
 
 
+class _MixedPage(list):
+    """A page whose malformed rows were reported as a gap; already counted as answered."""
+
+
+def _cv_mixed() -> type[BaseException]:
+    from openbb_finance.sources.convexvalue_source import ConvexValueMixedRows
+
+    return ConvexValueMixedRows
+
+
 async def read_newspages(
     fetch_page: Callable[[date, date, int], Awaitable[list[dict[str, Any]]]],
     *,
@@ -459,6 +534,12 @@ async def _read_news_window(
             if budget is not None:
                 budget.interrupted = True
             return _WindowProgress(rows, covered=False, oldest=earliest_instant(rows), reason="request budget")
+        except _cv_mixed() as exc:
+            # A mixed page is a valid answer: its good rows are merged and the malformed ones are a gap
+            # on this page (the plan: mixed pages keep the valid records and report the hole).
+            coverage.ok(len(exc.rows))
+            coverage.gap(f"{label}/page {page}", exc)
+            batch = _MixedPage(exc.rows)
         except Exception as exc:  # noqa: BLE001 — classified below
             scope = f"{label}/page {page}"
             if is_fatal(exc) or (page == 0 and first_window and _is_outage(exc)):
@@ -470,7 +551,8 @@ async def _read_news_window(
             return _WindowProgress(
                 rows, covered=False, oldest=earliest_instant(rows), reason=f"request failed at page {page}"
             )
-        coverage.ok(len(batch))
+        if not isinstance(batch, _MixedPage):
+            coverage.ok(len(batch))
         if not batch:
             return _WindowProgress(rows, covered=True, oldest=earliest_instant(rows))
         before_rows = len(rows)

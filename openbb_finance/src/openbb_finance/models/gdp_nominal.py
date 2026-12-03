@@ -93,7 +93,7 @@ class FinanceGdpNominalFetcher(Fetcher[FinanceGdpNominalQueryParams, list[Financ
             },
             credentials=dict(credentials) if credentials else {},
             source="oecd",
-            collector=collector,
+            collector=kwargs.get("collector"),
         )
         rows = [{**row, "source": "oecd"} for row in result.to_dicts()]
         if collector is not None:

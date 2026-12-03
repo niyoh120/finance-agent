@@ -22,8 +22,9 @@ from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.models._coverage import SourceCoverage, extracted_page, extraction_metadata
 from openbb_finance.models._cv_list import fetch_fmp_collected
-from openbb_finance.models._list_query import SORT_DIR_DESCRIPTION
+from openbb_finance.models._list_query import SINGLE_ENTITY_OFFSET_FIELD, SORT_DIR_DESCRIPTION
 from openbb_finance.models._transforms import head, sort_records, truncate_metadata
 
 
@@ -39,6 +40,7 @@ class FinanceEtfHoldingsQueryParams(QueryParams):
             "The limit is never sent upstream (the server ignores it)."
         ),
     )
+    offset: int = Field(**SINGLE_ENTITY_OFFSET_FIELD)
     sort_by: Literal["weight_percentage", "market_value", "shares_number"] | None = Field(
         default=None,
         description=(
@@ -83,7 +85,13 @@ class FinanceEtfHoldingsFetcher(Fetcher[FinanceEtfHoldingsQueryParams, list[Fina
     ) -> list[dict[str, Any]]:
         del credentials
         # The server ignores limit; request everything and truncate locally.
-        return await fetch_fmp_collected("etf/holdings", kwargs.get("collector"), symbol=query.symbol)
+        coverage = SourceCoverage("convexvalue")
+        rows = await fetch_fmp_collected(
+            "etf/holdings", kwargs.get("collector"), symbol=query.symbol, coverage=coverage
+        )
+        return extracted_page(
+            rows, None, coverage, collector=kwargs.get("collector")
+        )  # finalize_list slices and counts
 
     @staticmethod
     def transform_data(
@@ -100,4 +108,5 @@ class FinanceEtfHoldingsFetcher(Fetcher[FinanceEtfHoldingsQueryParams, list[Fina
         if query.sort_by:
             meta["sort_by"] = query.sort_by
             meta["sort_dir"] = query.sort_dir
+        extraction_metadata(data, into=meta)
         return AnnotatedResult(result=limited, metadata=meta)

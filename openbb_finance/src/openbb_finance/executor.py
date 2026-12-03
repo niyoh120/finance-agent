@@ -127,7 +127,8 @@ async def run_fetcher(
     # Stage 1 — parameter validation: every failure here is a parameter error. The one
     # exception is a nested ``ParameterValidationError`` (already classified) which propagates as-is.
     try:
-        query = fetcher.transform_query(params=dict(params))
+        query = fetcher.transform_query(params=_contract_int_params(fetcher, dict(params)))
+        _contract_window(fetcher, query)
     except ParameterValidationError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -162,7 +163,49 @@ async def run_fetcher(
         records = _normalize_records(transformed, _data_type(fetcher))
     except Exception as exc:  # noqa: BLE001 — malformed records
         raise _as_query_error(exc, source=source) from exc
+    # A fetcher that recorded a failed / partial source on the collector but returned rows (a later
+    # page failed, malformed rows were dropped) keeps those rows: the recorded errors surface as
+    # ``source_errors`` so the hole is reported with the result (the plan's partial-result rule).
+    metadata = attach_collector_metadata(metadata, collector)
     return Result(records=records, metadata=metadata)
+
+
+def _contract_int_params(fetcher: type[Fetcher], params: dict[str, Any]) -> dict[str, Any]:
+    """The integer-parameter contract, applied on the raw params before pydantic coerces them: every
+    ``int`` field of the command's QueryParams (``limit``, ``offset``, ``page``, ``year``, ``quarter``)
+    must be a real ``int`` as given — ``True``, ``5.0`` and ``"5"`` are parameter errors on every entry
+    point alike, before any upstream request."""
+    for name, info in fetcher.query_params_type.model_fields.items():
+        if name not in params or params[name] is None:
+            continue
+        annotation = info.annotation
+        args = getattr(annotation, "__args__", ()) or (annotation,)
+        if not (any(a is int for a in args) or annotation is int):
+            continue
+        value = params[name]
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+    return params
+
+
+def _contract_window(fetcher: type[Fetcher], query: Any) -> None:
+    """The date-window contract a command *declares* (``window_rule``), applied to the **parsed**
+    query — dates are ``date`` objects here whatever the caller passed (a midnight ``datetime``,
+    ``"2025-12-31"``), so the comparison never sees mixed types. The rule follows the command's own
+    semantics: a series refuses a reversed pair, an end too early for its look-back and a future-only
+    start; a day calendar refuses only a reversed pair. A command without a rule is not judged."""
+    rule = getattr(fetcher.query_params_type, "window_rule", None)
+    if rule is None:
+        return
+    start = getattr(query, "start_date", None)
+    end = getattr(query, "end_date", None)
+    if rule["kind"] == "series":
+        from openbb_finance.models._fmp import resolve_series_window
+        from openbb_finance.models._windows import utc_today
+
+        resolve_series_window(start, end, today=utc_today(), lookback=rule["lookback"])
+    elif rule["kind"] == "day" and start is not None and end is not None and start > end:
+        raise ValueError("start_date is after end_date")
 
 
 def _data_type(fetcher: type[Fetcher]) -> type[Data] | None:

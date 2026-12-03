@@ -14,7 +14,9 @@ from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.models._coverage import SourceCoverage, extracted_page, extraction_metadata
 from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
+from openbb_finance.models._list_query import SINGLE_ENTITY_OFFSET_FIELD
 
 # FMP camelCase -> snake_case. Special cases (period_ending etc.) follow the
 # openbb standard model field names; the rest are mechanical conversions.
@@ -38,6 +40,7 @@ class FinanceBalanceSheetQueryParams(QueryParams):
         ge=1,
         description="Max records to return. None sends no limit upstream and does not truncate locally.",
     )
+    offset: int = Field(**SINGLE_ENTITY_OFFSET_FIELD)
     sort_by: Literal["period_ending", "fiscal_year", "filing_date"] = Field(
         default="period_ending", description="Field to sort by locally (applied before limit)."
     )
@@ -112,7 +115,18 @@ class FinanceBalanceSheetData(BalanceSheetData):
     treasury_stock: int | None = Field(default=None)
 
 
-@command("stocks.fundamental.balance", "资产负债表（ConvexValue/FMP），按 period_ending 降序")
+def _ttm_row(row: dict[str, Any]) -> dict[str, Any]:
+    """A TTM statement row -> the standard field names (the ``TTM`` suffix stripped inside the shape
+    check, so the standard model judges the normalized row); every stripped metric column must be a
+    number or null — a metric printed as text is a malformed row."""
+    from openbb_finance.models._fmp import StatementRow, strip_suffix_keep_case
+
+    out = strip_suffix_keep_case(row, "TTM")
+    StatementRow.model_validate(out)  # every metric finite; the standard model's aliases map the rest
+    return out
+
+
+@command("equity.fundamental.balance", "资产负债表（ConvexValue/FMP），按 period_ending 降序")
 class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[FinanceBalanceSheetData]]):
     """Fetcher for ConvexValue/FMP balance sheets."""
 
@@ -130,13 +144,18 @@ class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[Fi
     ) -> list[dict[str, Any]]:
         del credentials
         endpoint = "balance-sheet-statement-ttm" if query.period == "ttm" else "balance-sheet-statement"
-        return await fetch_fmp_collected(
+        coverage = SourceCoverage("convexvalue")
+        rows = await fetch_fmp_collected(
             endpoint,
             kwargs.get("collector"),
+            _ttm_row if query.period == "ttm" else (lambda r: r),
+            coverage=coverage,
             symbol=query.symbol,
             period=None if query.period == "ttm" else query.period,
             limit=query.limit,
         )
+        # Not sliced here: ``finalize_list`` sorts, slices and counts in transform_data.
+        return extracted_page(rows, None, coverage, collector=kwargs.get("collector"))
 
     @staticmethod
     def transform_data(
@@ -145,10 +164,12 @@ class FinanceBalanceSheetFetcher(Fetcher[FinanceBalanceSheetQueryParams, list[Fi
         **kwargs: Any,
     ) -> AnnotatedResult[list[FinanceBalanceSheetData]]:
         del kwargs
-        return finalize_list(
+        result = finalize_list(
             data,
             FinanceBalanceSheetData,
             sort_by=query.sort_by,
             sort_dir=query.sort_dir,
             limit=query.limit,
         )
+        extraction_metadata(data, into=result.metadata)
+        return result

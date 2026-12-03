@@ -52,6 +52,40 @@ def sort_records(
     return with_value + without_value
 
 
+def sort_rows_standard(
+    rows: list[dict[str, Any]], model: Any, sort_by: str, sort_dir: SortDir = "asc"
+) -> list[dict[str, Any]]:
+    """Sort raw provider rows by a **standard** field name with ``None`` always last.
+
+    The sort key is read through ``model`` (the row validated and dumped with its standard names), so
+    an upstream camelCase or aliased key (``dateAdded`` -> ``date_added``, ``freeFloat`` ->
+    ``free_float``) sorts on the normalized value, and numbers compare numerically instead of as text.
+    ``bool`` sorts after numbers; anything else compares as text. Rows the model cannot validate sort
+    last among the ``None`` group (they are still returned; validation reports them later).
+    """
+    if not sort_by:
+        return rows
+
+    def key(row: dict[str, Any]) -> tuple[int, int, Any]:
+        try:
+            value = model.model_validate(row).model_dump().get(sort_by)
+        except Exception:  # noqa: BLE001 — an invalid row sorts last, the caller decides its fate
+            return (2, 0, "")
+        if value is None:
+            return (1, 0, "")
+        if isinstance(value, bool):
+            return (0, 1, str(value))
+        if isinstance(value, (int, float)):
+            return (0, 0, value)
+        return (0, 1, str(value))
+
+    ordered = sorted(rows, key=key, reverse=(sort_dir == "desc"))
+    # ``reverse`` would put the None group first for desc: re-split so None stays last either way.
+    valued = [r for r in ordered if key(r)[0] == 0]
+    rest = [r for r in ordered if key(r)[0] != 0]
+    return valued + rest
+
+
 def require_bounded_limit(value: Any, *, default: int, maximum: int) -> int:
     """``limit`` for a paged command: a real integer in ``[1, maximum]``, or the default.
 
@@ -168,3 +202,17 @@ def truncate_metadata(records_before: list[Any], records_after: list[Any], **ext
     if len(records_after) < len(records_before):
         meta["truncated"] = True
     return meta
+
+
+def blank_to_none(value: Any) -> Any:
+    """A blank selector (``""``, ``"   ``) is the selector not being given: normalized to ``None`` so
+    every later check (has-symbol routing, forced paging, cross-market limit) sees one truth."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    return value
+
+
+#: Standard fields whose value is a NAME (a legal, display or institution name): an identity rule
+#: may accept a row that merely carries one of their keys, leaving the value's well-typedness to
+#: the model. Identifier fields (CIK, symbol, dates) never appear here.
+NAME_ALIASED_FIELDS = frozenset({"name", "legal_name", "holder_name", "investor_name"})

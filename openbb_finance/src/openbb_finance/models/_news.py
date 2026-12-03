@@ -21,16 +21,25 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
 
 from openbb_finance.collector import SourceCollector
 from openbb_finance.models._coverage import SourceCoverage, is_fatal
 from openbb_finance.models._merge import dedupe_rows, news_day_title_key, news_url_key
-from openbb_finance.models._paging import NewsBudget, RequestBudgetSpent, read_newspages
+from openbb_finance.models._paging import (
+    NewsBudget,
+    RequestBudgetSpent,
+    _page_fingerprint,
+    earliest_instant,
+    is_stopped,
+    merge_pages,
+    read_newspages,
+)
 from openbb_finance.models._windows import FMP_NEWS_MAX_PAGE, date_range_key
 from openbb_finance.redact import categorize
 from openbb_finance.sources.base import SourceSkippedError
+from openbb_finance.sources.convexvalue_source import ConvexValueMixedRows
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +237,7 @@ async def fetch_fmp_news(
     coverage: SourceCoverage,
     snapshot: bool = False,
     max_rows: int | None = None,
+    feed: str | None = None,
 ) -> list[dict[str, Any]]:
     """FMP ``news/stock`` / ``news/stock-latest`` / ``news/general-latest`` with narrowing recovery.
 
@@ -253,27 +263,94 @@ async def fetch_fmp_news(
     latest = symbol is None
     # FMP spells US class shares with a dash (``BRK-B``); ``symbols=BRK.B`` answers 0 rows (live, 2026-11-27).
     fmp_symbol = to_fmp_symbol(symbol) if symbol else None
+    feed = feed or ("general" if world else "stock")
 
     async def fetch_page(w_start: date | None, w_end: date | None, page: int) -> list[dict[str, Any]]:
         # A dated query asks for the New-York dates covering the UTC window; the undated snapshot asks
         # for the feed's true latest page, which the upstream would otherwise cut to "today" (F16).
         ny_from, ny_to = ny_bounds_covering_utc_days(w_start, w_end) if w_start and w_end else (None, None)
         if world:
-            return await source.fetch_world_news_page(start=ny_from, end=ny_to, page=page)
-        return await source.fetch_news_page(fmp_symbol, start=ny_from, end=ny_to, page=page, latest=latest)
+            if feed in ("forex", "crypto"):
+                return await source.fetch_world_feed_page(
+                    feed=feed, symbols=fmp_symbol, start=ny_from, end=ny_to, page=page
+                )
+            if feed == "general":
+                return await source.fetch_world_news_page(start=ny_from, end=ny_to, page=page)
+            return await source.fetch_world_news_page(start=ny_from, end=ny_to, page=page, feed=feed)
+        if feed == "stock":
+            return await source.fetch_news_page(fmp_symbol, start=ny_from, end=ny_to, page=page, latest=latest)
+        return await source.fetch_news_page(fmp_symbol, start=ny_from, end=ny_to, page=page, latest=latest, feed=feed)
 
     if snapshot:
-        try:
-            batch = await fetch_page(None, None, 0)
-        except Exception as exc:  # noqa: BLE001 — recorded, classified by the caller
-            if is_fatal(exc):
-                coverage.stop(exc, f"{date_range_key(start, end)}/page 0")
+        # A market snapshot reads pages until the caller's page is satisfied or the feed ends. Rows
+        # merge by the caller's identity (URL), so a page repeating earlier rows cannot satisfy the
+        # cap on its own; a chain that stalls with the page unsatisfied is a reported gap, never a
+        # silent empty answer.
+        identity = news_url_key if world else news_day_title_key
+        rows: list[dict[str, Any]] = []
+        seen: set[Any] = set()
+        previous: str | None = None
+        for page in range(FMP_NEWS_MAX_PAGE + 1):
+            if is_stopped():
+                coverage.gap(f"{date_range_key(start, end)}/page {page}", RuntimeError("source stopped"))
+                coverage.truncated = True
+                break
+            try:
+                batch = await fetch_page(None, None, page)
+            except ConvexValueMixedRows as exc:
+                coverage.ok(len(exc.rows))
+                coverage.gap(f"{date_range_key(start, end)}/page {page}", exc)
+                coverage.truncated = True  # rows were lost from this page: the total is unknown
+                batch = exc.rows
+            except RequestBudgetSpent as exc:
+                coverage.gap(f"{date_range_key(start, end)}/page {page}", exc)
+                coverage.truncated = True
+                break
+            except Exception as exc:  # noqa: BLE001 — recorded, classified by the caller
+                if is_fatal(exc):
+                    coverage.stop(exc, f"{date_range_key(start, end)}/page {page}")
+                else:
+                    coverage.gap(f"{date_range_key(start, end)}/page {page}", exc)
+                coverage.truncated = True
+                break
             else:
-                coverage.gap(f"{date_range_key(start, end)}/page 0", exc)
-            return []
-        coverage.ok(len(batch))
-        rows = [row for row in batch if row.get("date") is not None]
-        return rows if world else [_tag(row, "market_feed") for row in rows]
+                coverage.ok(len(batch))
+            if not batch:
+                break
+            fingerprint = _page_fingerprint(batch)
+            if page and fingerprint == previous:
+                coverage.gap(
+                    f"{date_range_key(start, end)}/page {page}",
+                    RuntimeError(f"page {page} repeats page {page - 1}: stopped, later rows not fetched"),
+                )
+                coverage.truncated = True
+                break
+            previous = fingerprint
+            for row in batch:
+                if row.get("date") is None:
+                    continue
+                key = identity(row)
+                if key is None:
+                    key = ("row", id(row))
+                if isinstance(key, list):
+                    key = tuple(key)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(row)
+            if max_rows is not None and len(rows) >= max_rows:
+                coverage.truncated = True  # the cap cut the snapshot: rows may continue upstream
+                break
+            if page == FMP_NEWS_MAX_PAGE:
+                # The page cap ended the chain without an empty page: the snapshot may continue
+                # upstream. The range is named and the total stays unknown (never a claimed 21 pages).
+                coverage.gap(
+                    f"{date_range_key(start, end)}/page > {FMP_NEWS_MAX_PAGE}",
+                    RuntimeError(f"page cap ({FMP_NEWS_MAX_PAGE + 1} pages) reached before an empty page"),
+                )
+                coverage.truncated = True
+        out = rows if world else [_tag(row, "market_feed") for row in rows]
+        return out
 
     budget = NewsBudget(max_rows=max_rows, identity=news_url_key if world else news_day_title_key)
     rows = await read_newspages(
@@ -284,8 +361,9 @@ async def fetch_fmp_news(
         max_pages=FMP_NEWS_MAX_PAGE,
         budget=budget,
     )
-    if budget.capped or budget.interrupted:
-        # A cap, a request budget, or a stopped source cut the chain: rows exist upstream beyond it.
+    if budget.capped or budget.interrupted or coverage.gaps:
+        # A cap, a request budget, a stopped source, or a page that lost malformed rows: the merged
+        # total is unknown (rows exist upstream that are not in hand).
         coverage.truncated = True
     if budget.uncovered:
         # The page cap or the narrowing budget left dates unread: the rows in hand are a prefix, so the
@@ -295,6 +373,179 @@ async def fetch_fmp_news(
     if world:
         return kept
     return [_tag(row, "market_feed" if latest else "symbol") for row in kept]
+
+
+#: Largest page index requested from ``fmp-articles`` for one command.
+FMP_ARTICLES_MAX_PAGE = 20
+
+
+def _unique_by_url(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows as the final output will count them: one per effective http(s) URL (the article
+    identity), rows without a usable URL kept as they are. The row cap must be judged on this
+    count, otherwise two same-URL rows on a page satisfy the cap while the caller's page is short."""
+    seen: set[Any] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        key = news_url_key(row)
+        if isinstance(key, list):
+            key = tuple(key)  # the identity is a list of (name, value) pairs: not hashable as is
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(row)
+    return out
+
+
+async def fetch_fmp_articles(
+    source: Any,
+    *,
+    start: date,
+    end: date,
+    coverage: SourceCoverage,
+    max_rows: int | None = None,
+    snapshot: bool = False,
+) -> list[dict[str, Any]]:
+    """``fmp-articles``: FMP's editorial articles, newest first, **undated upstream**.
+
+    The endpoint ignores ``from``/``to`` (the provider's own model warns about it), so the feed is read
+    page by page into history and filtered locally on the UTC publication day. An explicit offset on the
+    stamp is honoured; an offset-free stamp is read as America/New_York for this stream (disclosed in
+    the command notes). The chain ends at the first empty page, once ``max_rows`` usable rows are in hand
+    (single-source routing only), or when a whole page is strictly older than the window's lower bound.
+    No window narrowing is applied here (a date-less cursor cannot be narrowed by date).
+    """
+    from openbb_finance.models._windows import within_days
+
+    lower = datetime.combine(start, time.min, tzinfo=timezone.utc)
+    if snapshot:
+        # No date given: the provider's latest page(s) are the answer (same rule as the other world feeds);
+        # they are read up to the caller's row cap and kept whole, the window filter does not apply.
+        budget = NewsBudget(max_rows=max_rows, identity=news_url_key)
+        rows: list[dict[str, Any]] = []
+        previous_fingerprint: str | None = None
+        for page in range(FMP_ARTICLES_MAX_PAGE + 1):
+            if is_stopped():
+                coverage.gap(
+                    f"articles/page {page}", RuntimeError(f"skipped: {coverage.stop_reason or 'source stopped'}")
+                )
+                budget.interrupted = True
+                break
+            try:
+                batch = await source.fetch_fmp_articles_page(page=page)
+            except ConvexValueMixedRows as exc:
+                coverage.ok(len(exc.rows))
+                coverage.gap(f"articles/page {page}", exc)
+                batch = exc.rows
+            except RequestBudgetSpent as exc:
+                coverage.gap(f"articles/page {page}", exc)
+                budget.interrupted = True
+                break
+            except Exception as exc:  # noqa: BLE001
+                if is_fatal(exc) or not coverage.answered:
+                    coverage.stop(exc, f"articles/page {page}")
+                else:
+                    coverage.gap(f"articles/page {page}", exc)
+                budget.interrupted = True
+                break
+            else:
+                coverage.ok(len(batch))
+            if not batch:
+                break
+            fingerprint = _page_fingerprint(batch)
+            if fingerprint == previous_fingerprint:
+                coverage.gap(f"articles/page {page}", RuntimeError(f"page {page} repeats page {page - 1}: stopped"))
+                budget.interrupted = True
+                break
+            previous_fingerprint = fingerprint
+            rows = merge_pages(rows, batch)
+            if max_rows is not None and len(_unique_by_url([r for r in rows if r.get("date") is not None])) >= max_rows:
+                budget.capped = True  # the caller reports has_more, never a silent truncation
+                break
+            if page == FMP_ARTICLES_MAX_PAGE:
+                coverage.gap(
+                    f"articles/page > {FMP_ARTICLES_MAX_PAGE}",
+                    RuntimeError("page cap reached before the last page"),
+                )
+                budget.interrupted = True
+        if budget.capped or budget.interrupted or coverage.gaps:
+            # A cap, a cut read, or a page that lost malformed rows: the total is unknown.
+            coverage.truncated = True
+        return [row for row in rows if row.get("date") is not None]
+    budget = NewsBudget(max_rows=max_rows, identity=news_url_key)
+    rows: list[dict[str, Any]] = []
+    previous_fingerprint: str | None = None
+    for page in range(FMP_ARTICLES_MAX_PAGE + 1):
+        if is_stopped():
+            coverage.gap(f"articles/page {page}", RuntimeError(f"skipped: {coverage.stop_reason or 'source stopped'}"))
+            break
+        try:
+            batch = await source.fetch_fmp_articles_page(page=page)
+        except ConvexValueMixedRows as exc:
+            # A mixed page is a valid answer: its good rows are kept (already normalized by the
+            # adapter's transform), the malformed ones are a gap on this page.
+            coverage.ok(len(exc.rows))
+            coverage.gap(f"articles/page {page}", exc)
+            batch = exc.rows
+        except RequestBudgetSpent as exc:
+            coverage.gap(f"articles/page {page}", exc)
+            budget.interrupted = True
+            break
+        except Exception as exc:  # noqa: BLE001
+            if is_fatal(exc) or (page == 0 and not coverage.answered and not coverage.gaps):
+                coverage.stop(exc, f"articles/page {page}")
+            else:
+                coverage.gap(f"articles/page {page}", exc)
+            budget.interrupted = True
+            break
+        else:
+            coverage.ok(len(batch))
+        if not batch:
+            break
+        fingerprint = _page_fingerprint(batch)
+        if fingerprint == previous_fingerprint:
+            coverage.gap(f"articles/page {page}", RuntimeError(f"page {page} repeats page {page - 1}: stopped"))
+            budget.interrupted = True
+            break
+        previous_fingerprint = fingerprint
+        before = len(rows)
+        rows = merge_pages(rows, batch)
+        # The cap counts rows by their final identity (the URL): two page entries that share one URL
+        # are one record, and must not satisfy the caller's page on their own (the plan: count on the
+        # final de-duplicated set).
+        distinct: set[Any] = set()
+        usable_count = 0
+        for row in rows:
+            if row.get("date") is None or not within_days(row["date"], start, end):
+                continue
+            key = news_url_key(row) or ("row", id(row))
+            if isinstance(key, list):
+                key = tuple(key)
+            if key in distinct:
+                continue
+            distinct.add(key)
+            usable_count += 1
+        if max_rows is not None and usable_count >= max_rows:
+            budget.capped = True  # the cap cut the chain: rows may continue, the total stays unknown
+            break
+        oldest = earliest_instant(batch)
+        if oldest is not None and oldest < lower:
+            break  # a whole page older than the window: nothing newer can follow
+        if len(rows) == before and len(distinct) == before:
+            # Nothing new after the merge: every row was a duplicate already in hand — the same
+            # cursor-stall rule as the other feeds (the upstream cannot advance this chain).
+            coverage.gap(f"articles/page {page}", RuntimeError(f"page {page} added no new rows: stopped"))
+            budget.interrupted = True
+            break
+        if page == FMP_ARTICLES_MAX_PAGE:
+            coverage.gap(
+                f"articles/page > {FMP_ARTICLES_MAX_PAGE}", RuntimeError("page cap reached before the last page")
+            )
+            budget.interrupted = True
+    if budget.capped or budget.interrupted or coverage.gaps:
+        # A cap, a cut read, or a page that lost malformed rows: the total is unknown.
+        coverage.truncated = True
+    return [row for row in rows if row.get("date") is not None and within_days(row["date"], start, end)]
 
 
 def coverage_metadata(coverages: dict[str, SourceCoverage]) -> dict[str, Any]:
@@ -309,6 +560,7 @@ __all__ = [
     "dedupe_by_url",
     "dedupe_company_news",
     "fetch_finnhub",
+    "fetch_fmp_articles",
     "fetch_fmp_news",
     "fetch_futu_news",
     "futu_keyword",

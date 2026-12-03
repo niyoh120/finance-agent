@@ -6,7 +6,9 @@ https://tap.convexvalue.com/api/data
 
 Two data libraries under one subscription:
 - Massive options: /chains, /screen, /query, /mas/aggs, /mas/open-close
-- FMP (210 endpoints): /fmp/stable/<endpoint>
+- FMP: /fmp/stable/<endpoint> — the catalogue is whatever ``list_fmp_endpoints``
+  answers at call time (157 unique endpoints when verified on 2026-11-30;
+  docs/convexvalue-rest-api.md carries that day's snapshot).
 
 API key is read from the CV_API_KEY env var (configured as ${CV_API_KEY} in
 openbb_finance.toml / DEFAULT_CONFIG). Models call these helpers directly
@@ -227,6 +229,15 @@ async def _post(endpoint: str, body: dict[str, Any] | None = None) -> Any:
                 f"ConvexValue {endpoint} returned HTTP {response.status_code}", status_code=response.status_code
             )
             continue
+        if response.status_code in FATAL_STATUSES:
+            # A fatal answer proves the remaining requests of this source cannot succeed: every sibling
+            # branch of the running command sees the flag and dispatches nothing more (plan: 401/402/429
+            # stop the source immediately).
+            stop_active()
+            raise ConvexValueHttpError(
+                f"ConvexValue {endpoint} returned HTTP {response.status_code}: {response.text[:200]}",
+                status_code=response.status_code,
+            )
         if response.status_code >= 400:
             raise ConvexValueHttpError(
                 f"ConvexValue {endpoint} returned HTTP {response.status_code}: {response.text[:200]}",
@@ -246,14 +257,34 @@ def _stop_requested() -> bool:
     return is_stopped()
 
 
+def stop_active() -> None:
+    """Mark the running command's ConvexValue source as stopped (visible to every branch at once)."""
+    from openbb_finance.models._paging import stop_active as _stop
+
+    _stop()
+
+
+#: Statuses after which the rest of the source's requests cannot succeed (the plan's stop rule).
+FATAL_STATUSES = frozenset({401, 402, 429})
+
+
 class ConvexValueStoppedError(ConvexValueError):
     """The source stopped while this request was waiting: nothing was dispatched."""
 
 
 def _charge_attempt() -> None:
-    """Reserve one request from the running command's budget (raises when it is spent)."""
-    from openbb_finance.models._paging import charge_active
+    """Reserve one request from the running command's budget (raises when it is spent).
 
+    A bare ``fetch_fmp`` call with no enclosing command scope self-installs a one-request scope for
+    the duration of this call, so its fatal statuses stop only itself (never a later, unrelated
+    call in the same task)."""
+    from openbb_finance.models._paging import ACTIVE_BUDGET, charge_active, command_scope, ensure_cv_scope
+
+    if ACTIVE_BUDGET.get() is None:
+        with command_scope(need=1):
+            charge_active()
+        return
+    ensure_cv_scope()  # an explicit command scope exists; keep its budget and stop flag authoritative
     charge_active()
 
 

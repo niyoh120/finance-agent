@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
 from openbb_core.provider.abstract.query_params import QueryParams
 from openbb_core.provider.standard_models.etf_sectors import (
@@ -13,6 +14,7 @@ from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.models._coverage import SourceCoverage, extracted_page, extraction_metadata
 from openbb_finance.models._cv_list import fetch_fmp_collected
 
 
@@ -49,13 +51,22 @@ class FinanceEtfSectorsFetcher(Fetcher[FinanceEtfSectorsQueryParams, list[Financ
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        return await fetch_fmp_collected("etf/sector-weightings", kwargs.get("collector"), symbol=query.symbol)
+        coverage = SourceCoverage("convexvalue")
+        rows = await fetch_fmp_collected(
+            "etf/sector-weightings", kwargs.get("collector"), symbol=query.symbol, coverage=coverage
+        )
+        return extracted_page(
+            rows, None, coverage, collector=kwargs.get("collector")
+        )  # finalize_list slices and counts
 
     @staticmethod
     def transform_data(
         query: FinanceEtfSectorsQueryParams,
         data: list[dict[str, Any]],
         **kwargs: Any,
-    ) -> list[FinanceEtfSectorsData]:
+    ) -> AnnotatedResult[list[FinanceEtfSectorsData]]:
         del query, kwargs
-        return [FinanceEtfSectorsData.model_validate(row) for row in data]
+        records = [FinanceEtfSectorsData.model_validate(row) for row in data]
+        meta: dict[str, Any] = {"returned": len(records), "filtered": len(records)}
+        extraction_metadata(data, into=meta)
+        return AnnotatedResult(result=records, metadata=meta)

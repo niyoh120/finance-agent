@@ -9,26 +9,39 @@ steps here means each Fetcher only declares its endpoint and parameter mapping.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.data import Data
 
 from openbb_finance.collector import SourceCollector
+from openbb_finance.models._coverage import SourceCoverage
 from openbb_finance.models._transforms import head, sort_records, truncate_metadata
-from openbb_finance.sources import convexvalue as cv
 
 
-async def fetch_fmp_collected(endpoint: str, collector: SourceCollector | None, **params: Any) -> list[dict[str, Any]]:
-    """Call ``cv.fetch_fmp`` and record the outcome on *collector* when present."""
-    try:
-        rows = await cv.fetch_fmp(endpoint, **params)
-    except Exception as exc:
-        if collector is not None:
-            collector.record_error("convexvalue", exc)
-        raise
-    if collector is not None:
-        (collector.record_empty if not rows else collector.record_success)("convexvalue")
+async def fetch_fmp_collected(
+    endpoint: str,
+    collector: SourceCollector | None,
+    *transform: Callable[[dict[str, Any]], dict[str, Any]],
+    coverage: SourceCoverage | None = None,
+    **params: Any,
+) -> list[dict[str, Any]]:
+    """One CV list request for the legacy single-read fetchers (statements, estimates, ETF holdings):
+    the same path as :func:`openbb_finance.models._fmp.cv_rows_snapshot` — through the snapshot driver,
+    with the caller's coverage when it has one (the caller then records it at result time) or a
+    private one recorded here by the shared recorder."""
+    from openbb_finance.models._coverage import SourceCoverage as _Coverage
+    from openbb_finance.models._coverage import record_coverage
+    from openbb_finance.models._fmp import cv_rows
+    from openbb_finance.models._fmp_paging import read_snapshot
+
+    coverage = coverage if coverage is not None else _Coverage("convexvalue")
+    rows = await read_snapshot(
+        lambda: cv_rows(endpoint, collector, *transform, **params), coverage=coverage, scope=endpoint
+    )
+    # Recorded here, once, whatever coverage object was used: the caller only publishes it.
+    record_coverage(collector, coverage, rows)
     return rows
 
 

@@ -1251,3 +1251,54 @@ def test_fetchers_registered() -> None:
     assert FinanceEconomicIndicatorsFetcher.__name__ == "FinanceEconomicIndicatorsFetcher"
     assert FinanceGdpNominalFetcher.__name__ == "FinanceGdpNominalFetcher"
     assert FinanceAvailableIndicatorsFetcher.__name__ == "FinanceAvailableIndicatorsFetcher"
+
+
+# --------------------------------------------------------------------------- #
+# ConvexValue FMP single series (source=auto whitelist / source=convexvalue)
+# --------------------------------------------------------------------------- #
+
+
+async def test_fmp_exclusive_mortgage_series_routes_to_cv_with_365_day_lookback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC4: the mortgage series is served by CV under source=auto; a lone end_date looks back 365 days in
+    <=360-day segments, rows are de-duplicated across the year boundary and zeros are kept."""
+    from openbb_finance.sources import convexvalue as cv
+
+    calls: list[dict] = []
+
+    async def fake_fmp(endpoint, **params):
+        calls.append(params)
+        if "from" in params:
+            return [{"date": "2026-02-26", "name": "30YearFixedRateMortgageAverage", "value": 5.98}]
+        return [{"date": "2026-11-25", "name": "30YearFixedRateMortgageAverage", "value": 0}]
+
+    monkeypatch.setattr(cv, "fetch_fmp", fake_fmp)
+    result = await api.afetch(
+        "economy.indicators", symbol="30YearFixedRateMortgageAverage", country="US", end_date="2026-02-26"
+    )
+    assert len(result.records) == 1 and result.records[0].value == 5.98 and result.records[0].source == "convexvalue"
+    assert result.records[0].country == "US" and result.records[0].symbol == "30YearFixedRateMortgageAverage"
+    assert calls[0]["from"] == "2025-02-27" and calls[0]["to"] == "2026-02-21"  # first segment: 360 closed days
+    assert calls[1] == {"name": "30YearFixedRateMortgageAverage", "from": "2026-02-22", "to": "2026-02-26"}  # 5 days
+    assert len(calls) == 2  # two segments were requested; "segments" itself is gone from the metadata
+    # Both segments answered: no gap. A ``coverage`` entry may still be present for *notes* (e.g. a
+    # monthly series has fewer observations than the segment's day count) — its status is complete.
+    for entry in result.metadata.get("coverage", []):
+        assert entry["status"] == "complete" and not entry.get("gaps"), entry
+    calls.clear()
+    result = api.fetch("economy.indicators", symbol="30YearFixedRateMortgageAverage")
+    assert calls == [{"name": "30YearFixedRateMortgageAverage"}] and result.records[0].value == 0
+
+
+async def test_source_convexvalue_is_explicit_and_refuses_econdb_only_input() -> None:
+    for bad in (
+        {"symbol": "main", "source": "convexvalue"},
+        {"symbol": "GDP,CPI", "source": "convexvalue"},
+        {"symbol": "GDP", "country": "DE", "source": "convexvalue"},
+        {"symbol": "GDP", "transform": "toya", "source": "convexvalue"},
+    ):
+        with pytest.raises(ParameterValidationError):
+            api.fetch("economy.indicators", **bad)
+    described = api.describe("economy.indicators")
+    assert "source" in {p["name"] for p in described["params"]}

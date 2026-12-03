@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from openbb_finance.collector import ErrorDetail
 from openbb_finance.redact import describe_exception
 from openbb_finance.sources.base import SourceHttpError, SourceStoppedError
 
@@ -49,8 +50,51 @@ class ExtractedRows(list):
         self.metadata = dict(metadata)
 
 
-def extraction_metadata(data: Any) -> dict[str, Any]:
-    return dict(getattr(data, "metadata", {}) or {})
+def extracted_page(
+    rows: list[Any],
+    limit: int | None,
+    coverage: SourceCoverage | None = None,
+    *,
+    collector: Any = None,
+    **extra: Any,
+) -> ExtractedRows:
+    """The extraction-stage page of a single-entity list — the one exit every single-entity read
+    goes through: the caller's ``limit`` applied after the caller's sort, the list-count contract
+    (``returned`` / ``filtered`` / ``truncated`` = the local cut *or* the coverage's own truncation)
+    computed the same way for every command, and the coverage mirrored onto *collector* here (once
+    per gap; idempotent), so no caller can forget it and none needs to do it itself."""
+    from openbb_finance.models import _fmp_paging as paging
+
+    page = rows if limit is None else rows[:limit]
+    meta: dict[str, Any] = dict(extra)
+    if limit is not None:
+        # This exit sliced: it owns the list-count contract.
+        meta.update({"returned": len(page), "filtered": len(rows)})
+        meta["truncated"] = len(page) < len(rows)
+    # With ``limit=None`` the caller's ``finalize_list`` slices and counts in transform_data; only the
+    # coverage's own truncation travels from here (merged, never overriding the local count).
+    meta["truncated"] = meta.get("truncated", False) or bool(coverage is not None and coverage.truncated)
+    if coverage is not None:
+        meta.update(paging.coverage_metadata(coverage))
+        record_coverage(collector, coverage, page)
+    return ExtractedRows(page, meta)
+
+
+def extraction_metadata(data: Any, *, into: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The extraction stage's metadata (carried by an ``ExtractedRows``), optionally merged into *into*.
+
+    ``truncated`` is the union: a truncation the local slice computed (``limit`` cut rows) and one the
+    extraction computed (a gap, a budget) are both true statements about the result, so neither
+    overrides the other. Every other key is taken from the extraction when present.
+    """
+    meta = dict(getattr(data, "metadata", {}) or {})
+    if into is None:
+        return meta
+    truncated = into.get("truncated") or meta.get("truncated")
+    into.update(meta)
+    if truncated is not None:
+        into["truncated"] = truncated
+    return into
 
 
 @dataclass
@@ -131,6 +175,12 @@ class SourceCoverage:
         }
         if self.gaps:
             out["gaps"] = [{"scope": gap.scope, "category": gap.category, "message": gap.message} for gap in self.gaps]
+        if self.notes:
+            # Why a chain may have stopped short, kept as information (the status stays ``complete``):
+            # e.g. business days without an observation that may be holidays.
+            out["notes"] = [
+                {"scope": note.scope, "category": note.category, "message": note.message} for note in self.notes
+            ]
         return out
 
 
@@ -144,3 +194,36 @@ def is_fatal(exc: BaseException) -> bool:
     if isinstance(exc, SourceStoppedError):
         return True
     return isinstance(exc, SourceHttpError) and exc.fatal
+
+
+def record_coverage(collector: Any, coverage: SourceCoverage, rows: list[Any], *, source: str = "convexvalue") -> None:
+    """Mirror a command's CV coverage onto the collector — the single place that does so.
+
+    Every CV-backed fetcher's coverage reaches the collector here (never inline). A read with no
+    valid answer and gaps is the first gap's error; otherwise success / empty for the rows, then one
+    error per named gap. **Idempotent per gap**: a coverage may be mirrored again after it grew (the
+    read's gaps were recorded by the snapshot path, an expansion's are new) — each gap object is
+    reported once, so a two-stage read+expansion with two holes yields two ``source_errors``, not three.
+    The gap carries its own redacted category, kept as is.
+    """
+    if collector is None:
+        return
+    if coverage.answered == 0 and coverage.gaps:
+        _record_gap(collector, source, coverage.gaps[0])
+        return
+    (collector.record_success if rows else collector.record_empty)(source)
+    for gap in coverage.gaps:
+        _record_gap(collector, source, gap)
+
+
+_RECORDED: set[int] = set()
+
+
+def _record_gap(collector: Any, source: str, gap: Any) -> None:
+    if getattr(gap, "_recorded", False) or id(gap) in _RECORDED:
+        return
+    collector.errors.append(ErrorDetail(source=source, category=gap.category, message=gap.message))
+    try:
+        gap._recorded = True  # type: ignore[attr-defined]
+    except AttributeError:  # a frozen / slotted gap: identity in a side set
+        _RECORDED.add(id(gap))

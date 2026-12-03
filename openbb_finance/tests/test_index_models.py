@@ -156,7 +156,7 @@ async def test_available_indices_merges_tickflow_universe_api_with_static_indice
 
 class _FakeIndexRegistry:
     def ordered_by_names(self, names):
-        assert names == ["tickflow"]
+        assert names == ["tickflow", "convexvalue"]  # tickflow first, CV index-list as the fallback
         return [_FakeTickflowIndexSource()]
 
 

@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from datetime import date as dateType
 from datetime import datetime, time, timezone
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
@@ -39,6 +39,7 @@ from pydantic import Field
 from openbb_finance.commands import command
 from openbb_finance.errors import QueryError
 from openbb_finance.models._coverage import ExtractedRows, SourceCoverage, extraction_metadata, is_fatal
+from openbb_finance.models._list_query import day_window_rule
 from openbb_finance.models._merge import _content_identity, calendar_key, dedupe_rows, normalize_region
 from openbb_finance.models._paging import (
     ACTIVE_BUDGET,
@@ -72,6 +73,8 @@ CALENDAR_PRECEDENCE = ("convexvalue", "futunn")
 
 class FinanceEconomicCalendarQueryParams(EconomicCalendarQueryParams):
     """Economic calendar query (dates are UTC calendar days, closed on both ends)."""
+
+    window_rule: ClassVar[dict[str, Any]] = day_window_rule()
 
     start_date: dateType | None = Field(
         default=None,

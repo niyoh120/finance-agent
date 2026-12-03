@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date as dateType
 from typing import Any, Literal
 
 from openbb_core.provider.abstract.annotated_result import AnnotatedResult
@@ -12,7 +13,12 @@ from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.models import _fmp_paging as paging
+from openbb_finance.models._coverage import ExtractedRows, SourceCoverage
 from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
+from openbb_finance.models._fmp import strip_suffix
+from openbb_finance.models._list_query import SINGLE_ENTITY_OFFSET_FIELD
+from openbb_finance.models._transforms import require_positive_int_or_none
 
 _ALIAS: dict[str, str] = {
     "period_ending": "date",
@@ -28,12 +34,16 @@ class FinanceFinancialRatiosQueryParams(QueryParams):
     """Financial ratios query."""
 
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
-    period: Literal["annual", "quarter"] = Field(default="annual")
+    period: Literal["annual", "quarter", "ttm"] = Field(
+        default="annual",
+        description="annual (default), quarter, or ttm (ratios-ttm: the latest trailing-twelve-month row).",
+    )
     limit: int | None = Field(
         default=None,
         ge=1,
         description="Max records to return. None sends no limit upstream and does not truncate locally.",
     )
+    offset: int = Field(**SINGLE_ENTITY_OFFSET_FIELD)
     sort_by: Literal["period_ending", "fiscal_year"] = Field(
         default="period_ending", description="Field to sort by locally (applied before limit)."
     )
@@ -47,6 +57,12 @@ class FinanceFinancialRatiosData(FinancialRatiosData):
     """Financial ratios row (FMP field set, all retained)."""
 
     __alias_dict__ = _ALIAS
+
+    period_ending: dateType | None = Field(
+        default=None, description="Reporting period end; empty for TTM (not printed upstream)."
+    )
+    fiscal_period: str | None = Field(default=None, description="FY / Q1..Q4 / TTM.")
+    fiscal_year: int | None = Field(default=None)
 
     symbol: str | None = Field(default=None)
     reported_currency: str | None = Field(default=None)
@@ -84,7 +100,9 @@ class FinanceFinancialRatiosData(FinancialRatiosData):
     interest_debt_per_share: float | None = Field(default=None)
     inventory_turnover: float | None = Field(default=None)
     long_term_debt_to_capital_ratio: float | None = Field(default=None)
-    net_income_per_ebt: float | None = Field(default=None)
+    net_income_per_ebt: float | None = Field(
+        default=None, description="Net income / EBT (alias netIncomePerEBTTTM for ttm)."
+    )
     net_income_per_share: float | None = Field(default=None)
     net_profit_margin: float | None = Field(default=None)
     operating_cash_flow_coverage_ratio: float | None = Field(default=None)
@@ -111,7 +129,18 @@ class FinanceFinancialRatiosData(FinancialRatiosData):
     working_capital_turnover_ratio: float | None = Field(default=None)
 
 
-@command("stocks.fundamental.ratios", "财务比率（ConvexValue/FMP），按 period_ending 降序")
+def _strip_ttm(row: dict[str, Any]) -> dict[str, Any]:
+    """``ratios-ttm`` row -> standard field names (the shared suffix strip); ``fiscal_period`` = TTM, no
+    period end (none is printed)."""
+    out = strip_suffix(row, "TTM")
+    out.setdefault("symbol", row.get("symbol"))
+    out["period"] = "TTM"
+    out["calendarYear"] = None
+    out.pop("date", None)
+    return out
+
+
+@command("equity.fundamental.ratios", "财务比率（ConvexValue/FMP）：年报 / 季报 / TTM，按 period_ending 降序")
 class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, list[FinanceFinancialRatiosData]]):
     """Fetcher for ConvexValue/FMP financial ratios."""
 
@@ -119,6 +148,9 @@ class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, l
 
     @staticmethod
     def transform_query(params: dict[str, Any]) -> FinanceFinancialRatiosQueryParams:
+        params = dict(params)
+        # A bool / float / string limit must be rejected on the raw value (pydantic would coerce True -> 1).
+        params["limit"] = require_positive_int_or_none(params.get("limit"), name="limit")
         return FinanceFinancialRatiosQueryParams(**params)
 
     @staticmethod
@@ -128,15 +160,34 @@ class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, l
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        # ratios-ttm uses different field names and would need a separate Data
-        # class, so period is restricted to annual/quarter at the parameter level.
-        return await fetch_fmp_collected(
-            "ratios",
-            kwargs.get("collector"),
-            symbol=query.symbol,
-            period=query.period,
-            limit=query.limit,
-        )
+        coverage = SourceCoverage("convexvalue")
+        if query.period == "ttm":
+            # ratios-ttm answers one row with every field suffixed TTM (netIncomePerEBTTTM included);
+            # the suffix is stripped here so the standard field names validate, and the reporting period
+            # is marked TTM with the period end left empty (the endpoint prints no date).
+            # The TTM suffix is stripped *inside* the shape check, so the row schema judges the row
+            # under the standard field names the model will validate.
+            rows = await fetch_fmp_collected(
+                "ratios-ttm",
+                kwargs.get("collector"),
+                _strip_ttm,
+                symbol=query.symbol,
+                limit=query.limit,
+                coverage=coverage,
+            )
+        else:
+            rows = await fetch_fmp_collected(
+                "ratios",
+                kwargs.get("collector"),
+                symbol=query.symbol,
+                period=query.period,
+                limit=query.limit,
+                coverage=coverage,
+            )
+        # The snapshot path already mirrored this coverage onto the collector; only publish it here.
+        meta: dict[str, Any] = {"truncated": coverage.truncated}
+        meta.update(paging.coverage_metadata(coverage))
+        return ExtractedRows(rows, meta)
 
     @staticmethod
     def transform_data(
@@ -145,10 +196,16 @@ class FinanceFinancialRatiosFetcher(Fetcher[FinanceFinancialRatiosQueryParams, l
         **kwargs: Any,
     ) -> AnnotatedResult[list[FinanceFinancialRatiosData]]:
         del kwargs
-        return finalize_list(
+        from openbb_finance.models._coverage import extraction_metadata
+
+        result = finalize_list(
             data,
             FinanceFinancialRatiosData,
             sort_by=query.sort_by,
             sort_dir=query.sort_dir,
             limit=query.limit,
         )
+        extraction_metadata(
+            data, into=result.metadata
+        )  # merges; a local truncation is kept  # the read's named gaps travel with the rows
+        return result

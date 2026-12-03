@@ -4,7 +4,7 @@
 
 # 1\. 概述
 
-ConvexValue 后端提供完整的 REST API，覆盖美股期权实时数据、期权历史K线、以及 FMP 全量金融数据（基本面、财报、分析师预测、ETF持仓、SEC文件、内部人交易等共 210 个接口）。
+ConvexValue 后端提供完整的 REST API，覆盖美股期权实时数据、期权历史K线、以及 FMP 全量金融数据（基本面、财报、分析师预测、ETF持仓、SEC文件、内部人交易等；目录以实时 `list_fmp_endpoints` 为准，2026-11-30 核验为 157 个唯一接口）。
 
 ## 基本信息
 
@@ -281,7 +281,7 @@ POST /mas/open-close
 
 # 8\. FMP 金融数据接口
 
-通过统一入口访问 Financial Modeling Prep 的全量金融数据，共 210 个 endpoint。路径格式：`/fmp/stable/<endpoint_name>`
+通过统一入口访问 Financial Modeling Prep 的全量金融数据。**目录以实时 `list_fmp_endpoints` 为准**（2026-11-30 核验为 157 个唯一 endpoint；此前文档写的 210 为历史值）。路径格式：`/fmp/stable/<endpoint_name>`
 
 ## Endpoint
 
@@ -332,7 +332,22 @@ curl -X POST https://tap.convexvalue.com/api/data/fmp/stable/batch-quote \
   -d '{"symbols":"AAPL,MSFT,NVDA"}'
 ```
 
-**完整 FMP 目录**：通过 MCP 接口 `tools/call` 调用 `list_fmp_endpoints` 可列出全部 210 个 endpoint。按 category 分组的完整列表见附录。
+**完整 FMP 目录**：通过 MCP 接口 `tools/call` 调用 `list_fmp_endpoints` 可列出全部 endpoint。2026-11-30 核验的完整列表见附录；目录变化以实时查询为准。
+
+**分页与请求大小（2026-11-30 实测）**：
+
+| 端点 | 行为 |
+|---|---|
+| `sec-filings-search/{symbol,cik,form-type}`、`sec-filings-financials`、`sec-filings-8k` | 服务端分页：`page` + `limit`（≤1000）；`from`/`to` 按 `acceptedDate` |
+| `senate-trades` / `house-trades` | 需 `symbol`（无 symbol 回 502）；服务端分页，`limit` ≤100 |
+| `senate-latest` / `house-latest` | 固定 250 行/页，`page` 翻页 |
+| `insider-trading/search` / `latest` | 服务端分页，`limit` ≤100；`reporting-name` 忽略 `page`，返回整份子串匹配列表 |
+| `search-symbol` / `search-name` | 单页，上限 500 行 |
+| `stock-list` / `etf-list` | 忽略 `limit`，整份返回（股票约 9.6 万行、ETF 约 1.7 万行） |
+| `shares-float-all` | 固定 1000 行/页 |
+| `institutional-ownership/extract` | 固定 30 行/页；`extract-analytics/holder` `limit` ≤100；`symbol-positions-summary` / `extract*` 需同时给 `year` 与 `quarter`，半指定期次回 502 |
+| `treasury-rates` | `from`/`to` 日期区间 |
+| `fmp-articles` | 忽略 `from`/`to`，`page` + `limit` 向历史翻页 |
 
 ---
 
@@ -565,27 +580,28 @@ if __name__ == "__main__":
 
 # 附录：FMP 接口分类总览
 
-共 210 个 FMP endpoint，按以下类别组织（部分列举）：
+共 **157** 个 FMP endpoint（`list_fmp_endpoints` 实时核验，2026-11-30），按 category 分组：
 
-|类别|代表接口|
+|类别|接口|
 |---|---|
-|**Company**|profile, company\-notes, enterprise\-values, rating|
-|**Statements**|income\-statement, balance\-sheet\-statement, cash\-flow\-statement \(含 as\-reported / growth / ttm / bulk 变体\)|
-|**Quote**|batch\-quote, batch\-quote\-short, batch\-aftermarket\-quote, batch\-exchange\-quote, batch\-etf\-quotes|
-|**Chart**|historical\-price\-full, technical\-indicators/\*, historical\-chart/\*|
-|**Analyst**|analyst\-estimates, analyst\-stock\-recommendations, price\-target|
-|**SecFilings**|sec\-filings, all\-industry\-classification|
-|**InsiderTrades**|insider\-trades, senate\-trades, acquisition\-of\-beneficial\-ownership|
-|**ETFs / MutualFunds**|etf/holdings, etf/sector\-weightings, mutual\-fund\-holdings|
-|**Calendar**|earnings\-calendar, dividend\-calendar, ipo\-calendar, stock\-split\-calendar|
-|**CommitmentOfTraders**|commitment\-of\-traders\-report, commitment\-of\-traders\-analysis|
-|**News**|stock\-news, press\-releases, fmp\-articles|
-|**Market**|market\-capitalization, biggest\-gainers, biggest\-losers, most\-active|
-|**Crypto**|batch\-crypto\-quotes, crypto\-list|
-|**Forex**|batch\-forex\-quotes, forex\-list|
-|**Commodity**|batch\-commodity\-quotes, commodities\-list|
-|**Indexes**|batch\-index\-quotes, index\-list|
+| **Analyst** | analyst-estimates |
+| **Calendar** | earnings, earnings-calendar |
+| **Chart** | historical-chart/15min, historical-chart/1hour, historical-chart/1min, historical-chart/30min, historical-chart/4hour, historical-chart/5min, historical-price-eod/dividend-adjusted, historical-price-eod/full, historical-price-eod/light, historical-price-eod/non-split-adjusted |
+| **Company** | company-notes, delisted-companies, employee-count, executive-compensation-benchmark, governance-executive-compensation, historical-employee-count, historical-market-capitalization, key-executives, market-capitalization, market-capitalization-batch, mergers-acquisitions-latest, mergers-acquisitions-search, profile, profile-cik, shares-float, shares-float-all, stock-peers |
+| **Directory** | actively-trading-list, available-countries, available-exchanges, available-industries, available-sectors, cik-list, earnings-transcript-list, etf-list, financial-statement-symbol-list, stock-list, symbol-change |
+| **DiscountedCashFlow** | custom-discounted-cash-flow, custom-levered-discounted-cash-flow, discounted-cash-flow, levered-discounted-cash-flow |
+| **EarningsTranscript** | earning-call-transcript, earning-call-transcript-dates, earning-call-transcript-latest |
+| **Economics** | economic-calendar, economic-indicators, market-risk-premium, treasury-rates |
+| **EtfAndMutualFunds** | etf/asset-exposure, etf/country-weightings, etf/holdings, etf/info, etf/sector-weightings, funds/disclosure, funds/disclosure-dates, funds/disclosure-holders-latest, funds/disclosure-holders-search |
+| **Form13F** | institutional-ownership/dates, institutional-ownership/extract, institutional-ownership/extract-analytics/holder, institutional-ownership/holder-industry-breakdown, institutional-ownership/holder-performance-summary, institutional-ownership/industry-summary, institutional-ownership/latest, institutional-ownership/symbol-positions-summary |
+| **Indexes** | batch-index-quotes, dowjones-constituent, historical-dowjones-constituent, historical-nasdaq-constituent, historical-sp500-constituent, index-list, nasdaq-constituent, quote, quote-short, sp500-constituent |
+| **InsiderTrades** | acquisition-of-beneficial-ownership, insider-trading-transaction-type, insider-trading/latest, insider-trading/reporting-name, insider-trading/search, insider-trading/statistics |
+| **MarketHours** | all-exchange-market-hours, exchange-market-hours, holidays-by-exchange |
+| **News** | fmp-articles, news/crypto, news/crypto-latest, news/forex, news/forex-latest, news/general-latest, news/press-releases, news/press-releases-latest, news/stock, news/stock-latest |
+| **Search** | company-screener, search-cik, search-cusip, search-exchange-variants, search-isin, search-name, search-symbol |
+| **SecFilings** | all-industry-classification, industry-classification-search, sec-filings-8k, sec-filings-company-search/cik, sec-filings-company-search/name, sec-filings-company-search/symbol, sec-filings-financials, sec-filings-search/cik, sec-filings-search/form-type, sec-filings-search/symbol, sec-profile, standard-industrial-classification-list |
+| **Senate** | house-latest, house-trades, senate-latest, senate-trades |
+| **Statements** | balance-sheet-statement, balance-sheet-statement-as-reported, balance-sheet-statement-growth, balance-sheet-statement-ttm, cash-flow-statement, cash-flow-statement-as-reported, cash-flow-statement-growth, cash-flow-statement-ttm, enterprise-values, financial-growth, financial-reports-dates, financial-reports-json, financial-reports-xlsx, financial-scores, financial-statement-full-as-reported, income-statement, income-statement-as-reported, income-statement-growth, income-statement-ttm, key-metrics, key-metrics-ttm, latest-financial-statements, owner-earnings, ratios, ratios-ttm, revenue-geographic-segmentation, revenue-product-segmentation |
+| **TechnicalIndicators** | technical-indicators/adx, technical-indicators/dema, technical-indicators/ema, technical-indicators/rsi, technical-indicators/sma, technical-indicators/standarddeviation, technical-indicators/tema, technical-indicators/williams, technical-indicators/wma |
 
-
-
-> (注：内容由 AI 生成，请谨慎参考）
+> 目录变化以实时 `list_fmp_endpoints` 为准；本文档数字为核验日快照。

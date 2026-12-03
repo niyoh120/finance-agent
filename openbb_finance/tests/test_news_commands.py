@@ -392,7 +392,7 @@ def test_boolean_limit_is_a_parameter_error_before_any_request(monkeypatch: pyte
     for command, params in (
         ("news.company", {"symbol": "AAPL", "limit": True}),
         ("news.world", {"limit": False}),
-        ("stocks.earnings-calendar", {"limit": True}),
+        ("equity.earnings-calendar", {"limit": True}),
     ):
         with pytest.raises(ParameterValidationError):
             api.fetch(command, **params)
@@ -548,7 +548,10 @@ def test_latest_feeds_without_dates_return_the_providers_latest_page_whole(monke
     rows = api.fetch("news.company").to_dicts()  # no dates at all: the market feed is FMP's latest page
     assert {r["title"] for r in rows} == {"convexvalue 26-0", "convexvalue 27-0", "convexvalue 27-1"}
     assert {r["_meta"]["match"] for r in rows} == {"market_feed"}
-    assert [c[4] for c in cv.calls] == [True] and [c[3] for c in cv.calls] == [0]  # latest feed, page 0 only
+    assert [c[4] for c in cv.calls] == [True, True] and [c[3] for c in cv.calls] == [
+        0,
+        1,
+    ]  # latest feed, page 0 then the confirming page 1 (its repeat ends the chain)
     rows = api.fetch("news.world").to_dicts()
     assert {r["title"] for r in rows} == {"yesterday", "convexvalue 26-0", "convexvalue 27-0", "convexvalue 27-1"}
 

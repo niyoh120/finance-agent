@@ -22,7 +22,7 @@ with every field. ``limit`` applies afterwards. ``publisher`` is the outlet;
 from __future__ import annotations
 
 from datetime import date as dateType
-from typing import Any
+from typing import Any, Literal
 
 from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
@@ -30,6 +30,8 @@ from openbb_core.provider.standard_models.company_news import CompanyNewsData, C
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.errors import QueryError
+from openbb_finance.models import _fmp_paging as paging
 from openbb_finance.models._coverage import ExtractedRows, SourceCoverage, extraction_metadata
 from openbb_finance.models._news import (
     NEWS_PRECEDENCE,
@@ -69,6 +71,11 @@ class FinanceCompanyNewsQueryParams(CompanyNewsQueryParams):
         default=None,
         description="Symbol to read news for. US tickers query Finnhub and FMP; HK/CN codes (00700.HK, "
         "000001.XSHE) are searched by their plain digits on Futu. Omit for the whole-market stock news feed.",
+    )
+    kind: Literal["news", "press-releases"] = Field(
+        default="news",
+        description="news (default: the Finnhub + FMP union / Futu keyword search) or press-releases "
+        "(FMP news/press-releases[-latest] through ConvexValue only).",
     )
     start_date: dateType | None = Field(
         default=None,
@@ -111,9 +118,14 @@ class FinanceCompanyNewsData(CompanyNewsData):
     )
 
 
-def route_company_news(registry: Any, symbol: str | None) -> list[Any]:
-    """Enabled, capable sources for the listing market of *symbol* (or the market feed)."""
-    if symbol:
+def route_company_news(registry: Any, symbol: str | None, kind: str = "news") -> list[Any]:
+    """Enabled, capable sources for the listing market of *symbol* (or the market feed).
+
+    ``kind=press-releases`` is a ConvexValue-only feed: the other sources have no such capability.
+    """
+    if kind == "press-releases":
+        names = ("convexvalue",)
+    elif symbol:
         names = ("finnhub", "convexvalue") if infer_market(symbol) == "us" else ("futunn",)
     else:
         names = ("convexvalue",)
@@ -121,7 +133,10 @@ def route_company_news(registry: Any, symbol: str | None) -> list[Any]:
     return [s for s in ordered if hasattr(s, "fetch_news_page") or hasattr(s, "fetch_news")]
 
 
-@command("news.company", "公司新闻（美股 Finnhub + FMP 并集，中港富途关键词搜索，省略 symbol 取全市场）")
+@command(
+    "news.company",
+    "公司新闻（美股 Finnhub + FMP 并集，中港富途关键词搜索，省略 symbol 取全市场；kind=press-releases 公告）",
+)
 class FinanceCompanyNewsFetcher(Fetcher[FinanceCompanyNewsQueryParams, list[FinanceCompanyNewsData]]):
     """Fetcher for multi-source merged company news."""
 
@@ -154,7 +169,18 @@ class FinanceCompanyNewsFetcher(Fetcher[FinanceCompanyNewsQueryParams, list[Fina
         )
         # The market feed without any date is the provider's latest page, kept whole (no "today only" filter).
         snapshot = query.symbol is None and query.start_date is None and query.end_date is None
-        sources = route_company_news(registry, query.symbol)
+        sources = route_company_news(registry, query.symbol, query.kind)
+        # Only the new press-releases feed carries the single-source rule; the default union keeps its
+        # original semantics (no enabled source = the empty union, a failed source = the others' rows).
+        cv_only = query.kind == "press-releases"
+        if not sources and cv_only:
+            raise QueryError.from_exception(
+                RuntimeError(
+                    f"the {query.kind!r} feed is served by ConvexValue only and that source is not "
+                    "available (no CV_API_KEY, or the source is disabled)"
+                ),
+                source="convexvalue",
+            )
         coverages: dict[str, SourceCoverage] = {}
         # A row cap is only safe with one source: a union re-sorts on the winning source's instant
         # (a duplicate collapses onto the higher-priority row), so "the newest k of this source" is
@@ -173,6 +199,7 @@ class FinanceCompanyNewsFetcher(Fetcher[FinanceCompanyNewsQueryParams, list[Fina
                     coverage=coverage,
                     snapshot=snapshot,
                     max_rows=max_rows,
+                    feed="press-releases" if query.kind == "press-releases" else "stock",
                 )
             if source.name == "finnhub":
                 return await fetch_finnhub(source, symbol=query.symbol, start=start, end=end, world=False)
@@ -199,6 +226,11 @@ class FinanceCompanyNewsFetcher(Fetcher[FinanceCompanyNewsQueryParams, list[Fina
             # that merely reached zero on the last successful request is a complete read.
             for coverage in coverages.values():
                 coverage.truncated = True
+        if query.kind == "press-releases":
+            # ConvexValue-only feed: every main request failing is a redacted QueryError, never an empty success.
+            paging.require_complete_or_raise(
+                coverages.get("convexvalue") or SourceCoverage("convexvalue"), source="convexvalue"
+            )
         start_i, end_i = page_window(len(rows), offset=query.offset, limit=query.limit)
         meta = coverage_metadata(coverages)
         meta["page"] = page_metadata(

@@ -1777,6 +1777,7 @@ dependencies = [
     { name = "httpx" },
     { name = "openbb-core" },
     { name = "openbb-econdb" },
+    { name = "openbb-fmp" },
     { name = "openbb-oecd" },
     { name = "pandas" },
     { name = "python-dateutil" },
@@ -1790,10 +1791,23 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "openbb-core", specifier = ">=1.6.13" },
     { name = "openbb-econdb", specifier = ">=1.5.0" },
+    { name = "openbb-fmp", specifier = "==1.6.1" },
     { name = "openbb-oecd", specifier = ">=1.6.0" },
     { name = "pandas", specifier = ">=2.0.0" },
     { name = "python-dateutil", specifier = ">=2.9.0" },
     { name = "tvscreener", specifier = ">=0.3.0" },
+]
+
+[[package]]
+name = "openbb-fmp"
+version = "1.6.1"
+source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
+dependencies = [
+    { name = "openbb-core" },
+]
+sdist = { url = "https://mirrors.aliyun.com/pypi/packages/a1/e6/58f475ce8fe1023eeba28f6b79bcb7970ccaaa8c2ab36d6f8e43b29cad25/openbb_fmp-1.6.1.tar.gz", hash = "sha256:5f6f27af6283075912df42f373c45ed37bc6970097342ed73110fb6101be5517" }
+wheels = [
+    { url = "https://mirrors.aliyun.com/pypi/packages/4c/0c/aed61cf40be9ef587eb354b9c4fc1c53e9b489c1407651a7dd38feac424a/openbb_fmp-1.6.1-py3-none-any.whl", hash = "sha256:b2d6f9b073a9593cde2c4836f2afc78a89301a42e32fb176495f06bfedc780ed" },
 ]
 
 [[package]]

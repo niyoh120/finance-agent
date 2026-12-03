@@ -145,7 +145,7 @@ class FinanceEarningsCalendarData(CalendarEarningsData):
     change_price: Any | None = Field(default=None, description="Price change as given by Futu (raw).")
 
 
-@command("stocks.earnings-calendar", "财报日历（美股 FMP 按挂牌地筛选，中港富途）")
+@command("equity.earnings-calendar", "财报日历（美股 FMP 按挂牌地筛选，中港富途）")
 class FinanceEarningsCalendarFetcher(Fetcher[FinanceEarningsCalendarQueryParams, list[FinanceEarningsCalendarData]]):
     """Fetcher for the per-market earnings calendar."""
 

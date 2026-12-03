@@ -67,9 +67,12 @@ async def first_source_with_data(
     accept: Callable[[Any], bool] | None = None,
     mode: str = FALLBACK,
     wrap: Callable[[Any], Any] | None = None,
+    winner: list[str] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Return the first enabled source's non-empty result, else ``[]``.
+
+    ``winner`` (a list) receives the name of the source whose result was returned, when one was.
 
     ``accept`` lets callers treat a non-empty payload as "no data" (for
     example an identifier-only quote row) and keep falling through. In
@@ -104,6 +107,8 @@ async def first_source_with_data(
         if collector is not None:
             (collector.record_success if result else collector.record_empty)(source.name)
         if result and (accept is None or accept(result)):
+            if winner is not None:
+                winner.append(source.name)
             return result
     if mode == SINGLE and last.exc is not None:
         from openbb_finance.errors import QueryError

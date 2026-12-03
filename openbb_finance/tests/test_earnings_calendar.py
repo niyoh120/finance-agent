@@ -191,13 +191,13 @@ def test_earnings_defaults_and_parameter_errors() -> None:
         date(2026, 11, 3),
     )
     with pytest.raises(ParameterValidationError):
-        api.fetch("stocks.earnings-calendar", market="jp")
+        api.fetch("equity.earnings-calendar", market="jp")
     with pytest.raises(ParameterValidationError):
-        api.fetch("stocks.earnings-calendar", start_date="2026-11-05", end_date="2026-11-01")
+        api.fetch("equity.earnings-calendar", start_date="2026-11-05", end_date="2026-11-01")
     with pytest.raises(ParameterValidationError):
-        api.fetch("stocks.earnings-calendar", limit=0)
+        api.fetch("equity.earnings-calendar", limit=0)
     with pytest.raises(ParameterValidationError):
-        api.fetch("stocks.earnings-calendar", sort_by="name")
+        api.fetch("equity.earnings-calendar", sort_by="name")
 
 
 # --------------------------------------------------------------------------- #
@@ -225,7 +225,7 @@ async def test_us_earnings_filters_by_listing_venue_keeps_adr_and_maps_class_sha
     use(monkeypatch, cv)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -259,7 +259,7 @@ async def test_us_earnings_repeated_page_ends_the_chain_with_a_gap_not_silently(
     cv = Repeating({day: []})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -281,7 +281,7 @@ async def test_us_earnings_malformed_report_date_drops_that_row_only(monkeypatch
     cv = FakeCV({day: [*rows]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -326,7 +326,7 @@ async def test_us_earnings_profile_lookups_run_once_per_distinct_code_and_concur
     cv = Concurrent({day: rows})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -351,7 +351,7 @@ async def test_us_earnings_class_share_whose_profile_points_abroad_is_excluded(m
     cv = Abroad({day: [fmp_row("BRK-B", day), fmp_row("AAPL", day)]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -378,7 +378,7 @@ async def test_us_earnings_non_numeric_cell_is_null_and_keeps_the_query_alive(mo
     cv = NaCell({day: []})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -395,11 +395,16 @@ async def test_us_earnings_non_numeric_cell_is_null_and_keeps_the_query_alive(mo
 
 
 def test_cv_rows_that_are_all_non_objects_are_a_failed_page() -> None:
-    from openbb_finance.sources.convexvalue_source import ConvexValuePayloadError, _rows
+    from openbb_finance.sources.convexvalue_source import ConvexValueMixedRows, ConvexValuePayloadError, _rows
 
     with pytest.raises(ConvexValuePayloadError, match="non-object"):
-        _rows([42])
-    assert _rows([]) == [] and _rows([{"a": 1}, 5]) == [{"a": 1}]  # a valid empty page, and valid rows survive
+        _rows([42], "economic-calendar")
+    assert _rows([], "economic-calendar") == []  # a valid empty page
+    # A mixed page keeps its valid rows and raises carrying them, so the driver reports the bad ones
+    # (``date`` is an identifying field of the calendar, so the dictionary is a valid row).
+    with pytest.raises(ConvexValueMixedRows) as excinfo:
+        _rows([{"date": "2026-01-15", "event": "CPI"}, 5], "economic-calendar")
+    assert excinfo.value.rows == [{"date": "2026-01-15", "event": "CPI"}] and excinfo.value.bad == 1
 
 
 async def test_us_earnings_upstream_dotted_class_spelling_selects_and_outputs_the_shared_alias(
@@ -411,7 +416,7 @@ async def test_us_earnings_upstream_dotted_class_spelling_selects_and_outputs_th
     )  # upstream spells the class share like the library
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -427,7 +432,7 @@ async def test_us_earnings_row_without_a_code_is_never_a_us_listing(monkeypatch:
     cv = FakeCV({day: [fmp_row("", day), fmp_row("AAPL", day)]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -493,7 +498,7 @@ async def test_futu_offset_cursor_pages_are_read_concurrently_and_completely(mon
     futu = OffsetPagedFutu({day: _cn_items(day, 1183)})
     use(monkeypatch, futu)
     first = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -507,7 +512,7 @@ async def test_futu_offset_cursor_pages_are_read_concurrently_and_completely(mon
         "has_more": True,
     }
     second = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -530,7 +535,7 @@ async def test_futu_offset_page_failure_keeps_the_other_pages_and_reports_the_pa
     futu = OffsetPagedFutu({day: _cn_items(day, 600)}, fail_offsets={40, 200})
     use(monkeypatch, futu)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -553,7 +558,7 @@ async def test_futu_window_over_a_week_is_read_in_segments(monkeypatch: pytest.M
     futu = OffsetPagedFutu(by_day)
     use(monkeypatch, futu)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date="2026-10-01",
         end_date="2026-10-31",
@@ -579,7 +584,7 @@ async def test_futu_earnings_row_without_a_code_is_dropped_with_a_gap(monkeypatc
     )
     use(monkeypatch, futu)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -602,7 +607,7 @@ async def test_futu_earnings_mixed_page_labels_rows_by_their_own_listing(monkeyp
     )
     use(monkeypatch, futu)
     hk = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -610,7 +615,7 @@ async def test_futu_earnings_mixed_page_labels_rows_by_their_own_listing(monkeyp
     )
     assert [(r.symbol, r.market) for r in hk.records] == [("00700.HK", "hk")]
     cn = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -632,7 +637,7 @@ async def test_futu_earnings_unconfirmed_listing_is_dropped_and_reported(monkeyp
     )
     use(monkeypatch, futu)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -691,7 +696,7 @@ async def test_us_earnings_symbol_selection_does_not_look_up_unrelated_codes(mon
     cv = Unrelated429({day: [fmp_row("OTHER-X", day), fmp_row("BRK-B", day)]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -709,7 +714,7 @@ async def test_earnings_default_page_reads_only_the_date_segments_it_needs(monke
     days = [date(2026, 6, 1) + timedelta(days=i) for i in range(28)]  # 4 segments of 7 days
     cv = FakeCV({d: [fmp_row(f"S{i:03d}", d) for i in range(100)] for d in days})  # 700 rows / segment
     use(monkeypatch, cv)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date="2026-06-01", end_date="2026-06-28")
+    result = api.fetch("equity.earnings-calendar", market="us", start_date="2026-06-01", end_date="2026-06-28")
     assert len(result.records) == 200  # the default page
     page = result.metadata["page"]
     assert page == {"offset": 0, "limit": 200, "returned": 200, "total": None, "has_more": True}
@@ -720,7 +725,7 @@ async def test_earnings_default_page_reads_only_the_date_segments_it_needs(monke
     # desc reads the newest segment first and the window is the newest 200 rows
     cv.calls.clear()
     result = api.fetch(
-        "stocks.earnings-calendar", market="us", start_date="2026-06-01", end_date="2026-06-28", sort_dir="desc"
+        "equity.earnings-calendar", market="us", start_date="2026-06-01", end_date="2026-06-28", sort_dir="desc"
     )
     assert {(c[0], c[1]) for c in cv.calls} == {(date(2026, 6, 22), date(2026, 6, 28))}
     assert max(r.report_date for r in result.records) == date(2026, 6, 28)
@@ -734,7 +739,7 @@ async def test_earnings_offset_pages_through_without_overlap(monkeypatch: pytest
     offset = 0
     while True:
         result = api.fetch(
-            "stocks.earnings-calendar",
+            "equity.earnings-calendar",
             market="us",
             start_date=day.isoformat(),
             end_date=day.isoformat(),
@@ -755,31 +760,31 @@ async def test_earnings_limit_is_forced_and_bounded(monkeypatch: pytest.MonkeyPa
     use(monkeypatch, cv)
     assert (
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat()
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat()
         ).metadata["page"]["limit"]
         == 200
     )
     assert (
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=None
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=None
         ).metadata["page"]["limit"]
         == 200
     )
     with pytest.raises(ParameterValidationError):
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=1001
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=1001
         )
     with pytest.raises(ParameterValidationError):
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=True
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=True
         )
     with pytest.raises(ParameterValidationError):
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), offset=-1
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), offset=-1
         )
     with pytest.raises(ParameterValidationError):
         api.fetch(
-            "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), offset=True
+            "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), offset=True
         )
 
 
@@ -799,7 +804,7 @@ async def test_us_earnings_short_non_empty_page_is_followed_to_the_empty_page(mo
     cv = Paged({day: []})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -821,7 +826,7 @@ async def test_us_earnings_foreign_suffix_wins_over_class_letter_whitelist(monke
     cv = Prague({day: [fmp_row("XYZ.PR", day), fmp_row("BRK-B", day), fmp_row("BRK-A", day)]})
     use(monkeypatch, cv)
     rows = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -844,7 +849,7 @@ async def test_us_earnings_directory_failure_is_visible_and_unambiguous_rows_sti
     cv = NoDirectory({day: [fmp_row("AAPL", day), fmp_row("XYZ.ABC", day)]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -863,7 +868,7 @@ async def test_us_earnings_symbol_filter_uses_the_class_share_alias(monkeypatch:
     use(monkeypatch, FakeCV({day: [fmp_row("BRK-B", day), fmp_row("BRK-A", day), fmp_row("AAPL", day)]}))
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -884,7 +889,7 @@ async def test_us_earnings_plan_sample_returns_amzn_on_feb_5_across_segments(mon
     use(monkeypatch, cv)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date="2026-02-01",
         end_date="2026-05-31",
@@ -908,12 +913,12 @@ async def test_us_earnings_sorting_is_stable_and_limit_applies_after_sorting(mon
     use(monkeypatch, cv)
 
     result = api.fetch(
-        "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=3
+        "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=3
     )
     assert [r.symbol for r in result.records] == ["AAPL", "BABA", "MSFT"]  # bare tickers before dotted class shares
     # ``sort_dir`` applies to the primary key (report date); within one day the standard symbol order stays ascending.
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -927,14 +932,14 @@ async def test_earnings_sort_dir_orders_report_dates(monkeypatch: pytest.MonkeyP
     days = [date(2026, 6, 1), date(2026, 6, 2), date(2026, 6, 3)]
     use(monkeypatch, FakeCV({d: [fmp_row("X", d)] for d in days}))
     asc = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date="2026-06-01",
         end_date="2026-06-03",
         limit=MAX_EARNINGS_LIMIT,
     )
     desc = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date="2026-06-01",
         end_date="2026-06-03",
@@ -954,7 +959,7 @@ async def test_us_earnings_segment_failure_is_pinned_to_report_dates_and_rest_is
     use(monkeypatch, cv)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=start.isoformat(),
         end_date=end.isoformat(),
@@ -976,7 +981,7 @@ async def test_us_earnings_single_source_zero_success_is_query_error(monkeypatch
 
     use(monkeypatch, Down({}))
     with pytest.raises(QueryError) as excinfo:
-        api.fetch("stocks.earnings-calendar", market="us")
+        api.fetch("equity.earnings-calendar", market="us")
     assert excinfo.value.detail.source == "convexvalue"
 
 
@@ -988,7 +993,7 @@ async def test_us_earnings_fatal_status_stops_the_remaining_segments_and_the_loo
     use(monkeypatch, cv)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=start.isoformat(),
         end_date=end.isoformat(),
@@ -1028,7 +1033,7 @@ async def test_hk_earnings_use_group_report_date_keep_leading_zeros_and_raw_code
     use(monkeypatch, futu)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date="2026-11-20",
         end_date="2026-11-20",
@@ -1048,7 +1053,7 @@ async def test_cn_earnings_map_a_share_codes_and_filter_by_symbol(monkeypatch: p
     use(monkeypatch, futu)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date="2026-11-20",
         end_date="2026-11-20",
@@ -1056,7 +1061,7 @@ async def test_cn_earnings_map_a_share_codes_and_filter_by_symbol(monkeypatch: p
     )
     assert sorted(r.symbol for r in result.records) == ["000001.XSHE", "600519.XSHG"]
     only = api.fetch(
-        "stocks.earnings-calendar", market="cn", start_date="2026-11-20", end_date="2026-11-20", symbol="000001"
+        "equity.earnings-calendar", market="cn", start_date="2026-11-20", end_date="2026-11-20", symbol="000001"
     )
     assert [r.symbol for r in only.records] == ["000001.XSHE"]
     assert futu.pages == 2  # one request per query (all + symbol filter); marketList=4 for CN
@@ -1069,7 +1074,7 @@ async def test_futu_earnings_page_failure_after_progress_keeps_rows_and_reports_
     use(monkeypatch, futu)
 
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date="2026-11-20",
         end_date="2026-11-20",
@@ -1084,7 +1089,7 @@ async def test_futu_earnings_zero_success_is_query_error(monkeypatch: pytest.Mon
     futu = FakeFutu([], fail_pages={0})
     use(monkeypatch, futu)
     with pytest.raises(QueryError) as excinfo:
-        api.fetch("stocks.earnings-calendar", market="hk", start_date="2026-11-20", end_date="2026-11-20")
+        api.fetch("equity.earnings-calendar", market="hk", start_date="2026-11-20", end_date="2026-11-20")
     assert excinfo.value.detail.source == "futunn"
 
 
@@ -1094,7 +1099,7 @@ async def test_earnings_default_limit_and_none(monkeypatch: pytest.MonkeyPatch) 
     assert (
         len(
             api.fetch(
-                "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat()
+                "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat()
             ).records
         )
         == 200
@@ -1102,7 +1107,7 @@ async def test_earnings_default_limit_and_none(monkeypatch: pytest.MonkeyPatch) 
     assert (
         len(
             api.fetch(
-                "stocks.earnings-calendar",
+                "equity.earnings-calendar",
                 market="us",
                 start_date=day.isoformat(),
                 end_date=day.isoformat(),
@@ -1114,7 +1119,7 @@ async def test_earnings_default_limit_and_none(monkeypatch: pytest.MonkeyPatch) 
     assert (
         len(
             api.fetch(
-                "stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=500
+                "equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat(), limit=500
             ).records
         )
         == 250
@@ -1138,7 +1143,7 @@ async def test_budget_counts_rows_after_the_symbol_filter(monkeypatch: pytest.Mo
     cv = FakeCV({d1: [fmp_row("OTHER", d1)], d2: [fmp_row("AAPL", d2)], d3: [fmp_row("AAPL", d3)]})
     use(monkeypatch, cv)
     first = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=d1.isoformat(),
         end_date=d3.isoformat(),
@@ -1146,7 +1151,7 @@ async def test_budget_counts_rows_after_the_symbol_filter(monkeypatch: pytest.Mo
         limit=1,
     )
     second = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=d1.isoformat(),
         end_date=d3.isoformat(),
@@ -1167,7 +1172,7 @@ async def test_budget_counts_rows_after_the_symbol_filter(monkeypatch: pytest.Mo
     futu = OffsetPagedFutu({day: items})
     use(monkeypatch, futu)
     page = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1194,10 +1199,10 @@ async def test_futu_segment_is_never_cut_by_row_count(monkeypatch: pytest.Monkey
     futu = OffsetPagedFutu({day: items})
     use(monkeypatch, futu)
     first = api.fetch(
-        "stocks.earnings-calendar", market="hk", start_date=day.isoformat(), end_date=day.isoformat(), limit=20
+        "equity.earnings-calendar", market="hk", start_date=day.isoformat(), end_date=day.isoformat(), limit=20
     )
     second = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="hk",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1228,7 +1233,7 @@ async def test_futu_rate_limit_stops_dispatch_keeps_pages_and_reports(monkeypatc
 
     futu.calendar_page = limited  # type: ignore[method-assign]
     use(monkeypatch, futu)
-    result = api.fetch("stocks.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
     # Dispatch stops at the rate limit: the offsets in flight with it (at most FUTUNN_PAGE_CONCURRENCY)
     # finish, nothing beyond is requested, and the second date segment is never started.
     assert 40 in requested and max(requested) < 40 + 20 * 6, requested
@@ -1261,7 +1266,7 @@ async def test_futu_request_budget_bounds_a_segment_visibly(monkeypatch: pytest.
 
     monkeypatch.setattr(ec, "RowBudget", Small)
     result = api.fetch(
-        "stocks.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000
+        "equity.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000
     )
     offsets = [o for o in futu.offsets if o is not None]
     assert len(offsets) <= 10, offsets
@@ -1285,14 +1290,14 @@ async def test_budget_counts_only_rows_that_survive_the_venue_filter_and_dedupe(
     cv = FakeCV({d1: [fmp_row("0700.HK", d1)], d2: [fmp_row("AAPL", d2)]})
     use(monkeypatch, cv)
     first = api.fetch(
-        "stocks.earnings-calendar", market="us", start_date=d1.isoformat(), end_date=d2.isoformat(), limit=1
+        "equity.earnings-calendar", market="us", start_date=d1.isoformat(), end_date=d2.isoformat(), limit=1
     )
     assert [(r.symbol, r.report_date) for r in first.records] == [("AAPL", d2)]
     # A repeated row (same source + date + symbol) is one result row: it must not fill a 2-row page.
     cv2 = FakeCV({d1: [fmp_row("AAPL", d1), fmp_row("AAPL", d1)], d2: [fmp_row("MSFT", d2)]})
     use(monkeypatch, cv2)
     page = api.fetch(
-        "stocks.earnings-calendar", market="us", start_date=d1.isoformat(), end_date=d2.isoformat(), limit=2
+        "equity.earnings-calendar", market="us", start_date=d1.isoformat(), end_date=d2.isoformat(), limit=2
     )
     assert [(r.symbol, r.report_date) for r in page.records] == [("AAPL", d1), ("MSFT", d2)]
 
@@ -1316,7 +1321,7 @@ async def test_rate_limit_behind_a_benign_failure_still_stops_the_source(monkeyp
 
     futu.calendar_page = mixed  # type: ignore[method-assign]
     use(monkeypatch, futu)
-    result = api.fetch("stocks.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
     assert max(requested) < 40 + 20 * 6, requested  # dispatch stopped at the 429
     windows = [w[0] for w in futu.windows]
     assert all("2026110" > w for w in windows), windows  # the second segment was never requested
@@ -1334,7 +1339,7 @@ async def test_futu_first_page_malformed_items_are_reported_on_the_offset_path(
     items += [{"stockCode": f"{i:05d}", "stockMarket": "HK", "stockName": "Co"} for i in range(2, 60)]
     futu = OffsetPagedFutu({day: items})
     use(monkeypatch, futu)
-    result = api.fetch("stocks.earnings-calendar", market="hk", start_date=day.isoformat(), end_date=day.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="hk", start_date=day.isoformat(), end_date=day.isoformat())
     gaps = [g["message"] for g in result.metadata["coverage"][0]["gaps"]]
     assert any("malformed" in message for message in gaps)
 
@@ -1346,7 +1351,7 @@ async def test_paging_stop_is_one_closed_interval_not_one_gap_per_segment(
     one interval so the response does not grow with the span."""
     cv = FakeCV({date(2026, 10, 30): [fmp_row("A", date(2026, 10, 30))]})
     use(monkeypatch, cv)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date="2000-01-01", end_date="2099-12-31", limit=1)
+    result = api.fetch("equity.earnings-calendar", market="us", start_date="2000-01-01", end_date="2099-12-31", limit=1)
     gaps = result.metadata["coverage"][0]["gaps"]
     paging = [g for g in gaps if "skipped: paging" in g["message"]]
     assert len(paging) == 1 and ".." in paging[0]["scope"]
@@ -1362,7 +1367,7 @@ async def test_has_more_is_false_when_no_valid_next_page_exists(monkeypatch: pyt
     cv = FakeCV({day: [fmp_row(f"S{i:04d}", day) for i in range(MAX_EARNINGS_LIMIT + 10)]})
     use(monkeypatch, cv)
     last = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1395,7 +1400,7 @@ async def test_no_request_is_dispatched_once_the_budget_is_spent(monkeypatch: py
 
     monkeypatch.setattr(ec, "RowBudget", Spent)
     result = api.fetch(
-        "stocks.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000
+        "equity.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000
     )
     requested = [o for o in futu.offsets if o is not None]
     assert len(requested) <= 3, requested  # page 0 + at most the pages the remaining budget allows
@@ -1445,7 +1450,7 @@ async def test_venue_lookups_skipped_by_the_budget_are_a_visible_gap(monkeypatch
 
     charging = Charging({day: [fmp_row("ZZZ.XYZ", day)]})
     use(monkeypatch, charging)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
     assert result.records == []
     gaps = [g["message"] for g in result.metadata["coverage"][0]["gaps"]]
     assert any("budget" in message or "could not be confirmed" in message for message in gaps), gaps
@@ -1458,7 +1463,7 @@ async def test_descending_skip_interval_uses_min_start_and_max_end(monkeypatch: 
     cv = FakeCV({date(2026, 6, 22): [fmp_row("A", date(2026, 6, 22))]})
     use(monkeypatch, cv)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="us",
         start_date="2026-06-01",
         end_date="2026-06-28",
@@ -1503,7 +1508,7 @@ async def test_budget_of_n_allows_exactly_n_dispatches(monkeypatch: pytest.Monke
             self.requests = 3
 
     monkeypatch.setattr(ec, "RowBudget", Three)
-    api.fetch("stocks.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000)
+    api.fetch("equity.earnings-calendar", market="cn", start_date=day.isoformat(), end_date=day.isoformat(), limit=1000)
     requested = [o for o in futu.offsets if o is not None]
     assert len(requested) == 3, requested  # exactly the budget, no lost unit
 
@@ -1536,7 +1541,7 @@ async def test_a_rate_limit_stops_a_sibling_retry_already_in_backoff(monkeypatch
     # SLOW is looked up first so it is already waiting out its backoff when LIMIT answers 429.
     cv = Shared({day: [fmp_row("SLOW.XYZ", day), fmp_row("LIMIT.XYZ", day)]})
     use(monkeypatch, cv)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
     # The slow lookup saw the stop (and did not dispatch); the rate limit is public.
     assert "SLOW.XYZ" in cv.after_stop
     assert any("429" in e["message"] for e in result.metadata.get("source_errors", []))
@@ -1572,7 +1577,7 @@ async def test_a_bare_code_survives_a_spent_budget(monkeypatch: pytest.MonkeyPat
             self.requests = 1  # the first page uses it up
 
     monkeypatch.setattr(ec, "RowBudget", One)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
     assert [r.symbol for r in result.records] == ["AAPL"]  # no request needed: never dropped
     gaps = [g["scope"] for g in result.metadata["coverage"][0]["gaps"]]
     assert any(scope.startswith("profile/ZZZ.XYZ") for scope in gaps)
@@ -1590,6 +1595,7 @@ async def test_a_real_transport_rate_limit_stops_a_sibling_lookup(monkeypatch: p
 
     day = date(2026, 11, 20)
     dispatched: list[str] = []
+    monkeypatch.setenv("CV_API_KEY", "test-fixture-key")  # the real ``_post`` needs a key; nothing leaves the socket
 
     class RealCV(FakeCV):
         """The real ConvexValue transport (``_post``) with a mocked socket."""
@@ -1619,7 +1625,7 @@ async def test_a_real_transport_rate_limit_stops_a_sibling_lookup(monkeypatch: p
     monkeypatch.setattr(httpx.AsyncClient, "__init__", patched_init)
     real = RealCV({day: [fmp_row("SLOW.XYZ", day), fmp_row("LIMIT.XYZ", day)]})
     use(monkeypatch, real)
-    result = api.fetch("stocks.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="us", start_date=day.isoformat(), end_date=day.isoformat())
     assert sum("LIMIT" in body for body in dispatched) == 1  # a 429 is never retried
     # The slow lookup was still in its backoff when the 429 landed, so it never reached the socket at
     # all: the stop flag set by the fatal catch was visible to its task.
@@ -1651,7 +1657,7 @@ async def test_parallel_offset_repeat_is_a_gap_not_a_complete_day(monkeypatch: p
 
     use(monkeypatch, Repeats())
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1691,7 +1697,7 @@ async def test_a_fatal_page_outranks_the_page_progress_diagnosis(monkeypatch: py
 
     futu.calendar_page = mixed  # type: ignore[method-assign]
     use(monkeypatch, futu)
-    result = api.fetch("stocks.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
+    result = api.fetch("equity.earnings-calendar", market="cn", start_date=d1.isoformat(), end_date=d2.isoformat())
     assert {20, 40} <= set(arrivals)  # both page outcomes were produced before the verdict
     assert any("429" in e["message"] for e in result.metadata["source_errors"])
     # The source stopped: the second date segment (2026-11-06..2026-11-10) was never requested.
@@ -1704,7 +1710,7 @@ async def test_a_float_total_equal_to_the_rows_read_is_complete(monkeypatch: pyt
     futu = OffsetPagedFutu({day: _cn_items(day, 40)})
     use(monkeypatch, futu)
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1744,7 +1750,7 @@ async def test_a_short_offset_page_is_a_hole_even_with_an_overflowing_tail(
 
     use(monkeypatch, ShortMiddle())
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1779,7 +1785,7 @@ async def test_a_first_page_whose_end_flag_contradicts_its_total_is_a_gap(
 
     use(monkeypatch, Contradiction())
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),
@@ -1811,7 +1817,7 @@ async def test_a_cursor_that_skips_offsets_is_a_gap(monkeypatch: pytest.MonkeyPa
 
     use(monkeypatch, Skipping())
     result = api.fetch(
-        "stocks.earnings-calendar",
+        "equity.earnings-calendar",
         market="cn",
         start_date=day.isoformat(),
         end_date=day.isoformat(),

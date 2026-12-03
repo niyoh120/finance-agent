@@ -10,7 +10,7 @@ Futu's flash list are current snapshots filtered on the UTC day; FMP
 from __future__ import annotations
 
 from datetime import date as dateType
-from typing import Any
+from typing import Any, Literal
 
 from openbb_core.provider.abstract.annotated_result import AnnotatedResult
 from openbb_core.provider.abstract.fetcher import Fetcher
@@ -19,12 +19,15 @@ from openbb_core.provider.standard_models.world_news import WorldNewsData
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.errors import QueryError
+from openbb_finance.models import _fmp_paging as paging
 from openbb_finance.models._coverage import ExtractedRows, SourceCoverage, extraction_metadata
 from openbb_finance.models._news import (
     NEWS_PRECEDENCE,
     coverage_metadata,
     dedupe_by_url,
     fetch_finnhub,
+    fetch_fmp_articles,
     fetch_fmp_news,
     fetch_futu_news,
     union_news,
@@ -55,6 +58,16 @@ class FinanceWorldNewsQueryParams(QueryParams):
     ``end_date`` / UTC today) so every entry point sends the same boundaries.
     """
 
+    category: Literal["general", "forex", "crypto", "articles"] = Field(
+        default="general",
+        description="general (default: the Finnhub + FMP + Futu union); forex / crypto (FMP news/<category> with "
+        "symbol = the pair such as EURUSD / BTCUSD over the date window, or news/<category>-latest without "
+        "symbol / dates; ConvexValue only); articles (FMP's own editorial articles, fmp-articles, ConvexValue only).",
+    )
+    symbol: str | None = Field(
+        default=None,
+        description="Currency pair or crypto pair for category=forex / crypto (e.g. EURUSD, BTCUSD).",
+    )
     start_date: dateType | None = Field(
         default=None,
         description="Start date (inclusive, UTC publication day). Default: the same day as end_date (one day).",
@@ -88,14 +101,28 @@ class FinanceWorldNewsData(WorldNewsData):
         default=None,
         description="Publishing outlet as the source reports it (distinct from `source`, the data vendor).",
     )
+    symbols: str | None = Field(
+        default=None,
+        description="Security / pair tags the provider attached (forex/crypto pair, article tickers); null otherwise.",
+    )
+    body: str | None = Field(default=None, description="Article body (category=articles only; HTML as published).")
 
 
-def route_world_news(registry: Any) -> list[Any]:
-    ordered = registry.ordered_by_names(list(NEWS_PRECEDENCE))
+#: ``category`` values served by ConvexValue alone (the other sources have no such feed).
+CV_ONLY_CATEGORIES = frozenset({"forex", "crypto", "articles"})
+
+
+def route_world_news(registry: Any, category: str = "general") -> list[Any]:
+    names = ("convexvalue",) if category in CV_ONLY_CATEGORIES else list(NEWS_PRECEDENCE)
+    ordered = registry.ordered_by_names(names)
+    if names == ("convexvalue",):
+        # The articles feed uses its own adapter method (fetch_fmp_articles_page); the generic world
+        # feed methods do not exist for it on the source.
+        return [s for s in ordered if hasattr(s, "fetch_world_news_page") or hasattr(s, "fetch_fmp_articles_page")]
     return [s for s in ordered if hasattr(s, "fetch_world_news_page") or hasattr(s, "fetch_world_news")]
 
 
-@command("news.world", "全球新闻（Finnhub + FMP + 富途快讯按有效 URL 并集）")
+@command("news.world", "全球新闻（Finnhub + FMP + 富途快讯按有效 URL 并集；category=forex/crypto/articles 单走 FMP）")
 class FinanceWorldNewsFetcher(Fetcher[FinanceWorldNewsQueryParams, list[FinanceWorldNewsData]]):
     """Fetcher for multi-source merged world news."""
 
@@ -123,10 +150,27 @@ class FinanceWorldNewsFetcher(Fetcher[FinanceWorldNewsQueryParams, list[FinanceW
         registry = resolve_registry(kwargs)
         collector = collector_from(kwargs)
         # Every world feed is a current snapshot: a lone end_date asks for that day; no date at all is the
-        # provider's latest page, kept whole (the plan: "the provider's available latest page").
+        # provider's latest page, kept whole (the plan: "the provider's available latest page"). A paired
+        # forex/crypto call without dates still reads the dated symbol feed: it defaults to the current
+        # UTC day (the endpoint needs both from and to).
         start, end = resolve_news_window(query.start_date, query.end_date, days=1)
-        snapshot = query.start_date is None and query.end_date is None
-        sources = route_world_news(registry)
+        if query.category in ("forex", "crypto") and query.symbol:
+            snapshot = False
+        else:
+            snapshot = query.start_date is None and query.end_date is None
+        sources = route_world_news(registry, query.category)
+        # Only the new ConvexValue-only categories (forex / crypto / articles) carry the single-source
+        # rule; the default general feed keeps its original union semantics (no enabled source = the
+        # empty union, a failed source = the others' rows), as the plan requires for existing commands.
+        cv_only = query.category in CV_ONLY_CATEGORIES
+        if not sources and cv_only:
+            raise QueryError.from_exception(
+                RuntimeError(
+                    f"the {query.category!r} feed is served by ConvexValue only and that source is not "
+                    "available (no CV_API_KEY, or the source is disabled)"
+                ),
+                source="convexvalue",
+            )
         coverages: dict[str, SourceCoverage] = {}
         # See company news: a row cap is only safe with one source (a union re-sorts a collapsed
         # duplicate onto the higher-priority row's instant).
@@ -135,15 +179,20 @@ class FinanceWorldNewsFetcher(Fetcher[FinanceWorldNewsQueryParams, list[FinanceW
         async def fetch(source: Any) -> list[dict[str, Any]]:
             if hasattr(source, "fetch_world_news_page"):
                 coverage = coverages.setdefault(source.name, SourceCoverage(source.name))
+                if query.category == "articles":
+                    return await fetch_fmp_articles(
+                        source, start=start, end=end, coverage=coverage, max_rows=max_rows, snapshot=snapshot
+                    )
                 return await fetch_fmp_news(
                     source,
-                    symbol=None,
+                    symbol=query.symbol,
                     start=start,
                     end=end,
                     world=True,
                     coverage=coverage,
                     snapshot=snapshot,
                     max_rows=max_rows,
+                    feed=query.category,
                 )
             if source.name == "finnhub":
                 return await fetch_finnhub(
@@ -174,6 +223,12 @@ class FinanceWorldNewsFetcher(Fetcher[FinanceWorldNewsQueryParams, list[FinanceW
             # that merely reached zero on the last successful request is a complete read.
             for coverage in coverages.values():
                 coverage.truncated = True
+        if cv_only:
+            # A ConvexValue-only category (forex / crypto / articles) is single-source: every main
+            # request failing is a redacted QueryError, never an empty success (the plan's CV rule).
+            paging.require_complete_or_raise(
+                coverages.get("convexvalue") or SourceCoverage("convexvalue"), source="convexvalue"
+            )
         start_i, end_i = page_window(len(rows), offset=query.offset, limit=query.limit)
         meta = coverage_metadata(coverages)
         meta["page"] = page_metadata(

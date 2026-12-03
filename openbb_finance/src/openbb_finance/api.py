@@ -30,6 +30,7 @@ from openbb_finance.executor import (
     run_provider_fetcher,
     run_sync,
 )
+from openbb_finance.models._paging import command_scope, reset_cv_scope
 from openbb_finance.redact import redact_any
 from openbb_finance.schema import describe_model
 
@@ -113,14 +114,20 @@ async def afetch(name: str, /, **params: Any) -> Result:
     """
     fetcher = get_command(name)
     collector = SourceCollector()
-    result = await run_fetcher(
-        fetcher,
-        params,
-        credentials=None,
-        source=name,
-        collector=collector,
-        extra_kwargs={"collector": collector},
-    )
+    # The business entry owns the command's shared budget + stop flag: every CV request of this
+    # invocation — retries, segments and sibling branches — is bounded by it and stops with it.
+    with command_scope(need=None):
+        try:
+            result = await run_fetcher(
+                fetcher,
+                params,
+                credentials=None,
+                source=name,
+                collector=collector,
+                extra_kwargs={"collector": collector},
+            )
+        finally:
+            reset_cv_scope()  # clear anything a legacy command installed inside the outer scope
     result.metadata = attach_collector_metadata(result.metadata, collector)
     result.metadata = redact_any(result.metadata)
     return result

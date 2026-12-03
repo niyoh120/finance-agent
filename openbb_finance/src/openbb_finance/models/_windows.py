@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 #: Default look-back of the news commands when the caller gives no window.
@@ -242,3 +243,23 @@ def clamp_dates(start: date | None, end: date | None) -> tuple[date | None, date
     if start is not None and end is not None and start > end:
         return end, start
     return start, end
+
+
+def utc_instant(value: Any) -> Any:
+    """An ISO stamp / datetime -> aware UTC datetime; an offset-free stamp is read as UTC; anything
+    unparseable — including a stamp whose UTC conversion leaves the datetime range
+    (``0001-01-01T00:00:00+01:00``) — is ``None`` (a missing instant), never an exception that would
+    fail the whole page. ``None`` and non-stamp values pass through as given."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace(" ", "T", 1).replace("Z", "+00:00"))
+        except (ValueError, OverflowError, OSError):
+            return None
+    else:
+        return value
+    try:
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+    except (OverflowError, OSError):  # the conversion crosses datetime.min / datetime.max
+        return None

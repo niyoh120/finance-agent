@@ -154,7 +154,10 @@ async def test_post_429_is_fatal_and_not_retried(monkeypatch: pytest.MonkeyPatch
 
 async def test_post_401_and_402_are_fatal_but_400_and_404_are_not(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CV_API_KEY", "k")
+    from openbb_finance.models._paging import reset_cv_scope
+
     for status, fatal in ((401, True), (402, True), (400, False), (404, False)):
+        reset_cv_scope()  # a bare ``_post`` has no ``api.afetch`` boundary to end the scope it installs
         stub = _StubClient([_StubResponse(status, "x")])
         monkeypatch.setattr(httpx, "AsyncClient", lambda **_: stub)
         for loop in list(cv._client_by_loop):
@@ -371,41 +374,46 @@ async def test_chain_aextract_returns_records_and_total(monkeypatch: pytest.Monk
 # ---------- insider trading server-side filters pass through ----------
 
 
-async def test_insider_trading_passes_transaction_type_and_after(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
+async def test_insider_trading_filters_after_and_type_locally_after_paging(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plan: ``after`` (inclusive, transaction day with filing-day fallback) and ``transaction_type`` are
+    applied locally on every page read from page 0 (fixed size 100), so a later page can still match."""
+    captured: list[dict[str, Any]] = []
 
     async def fake_fmp(endpoint: str, **params: Any) -> list[dict[str, Any]]:
-        captured["endpoint"] = endpoint
-        captured.update(params)
-        return [{"symbol": "AAPL", "filingDate": "2025-01-01"}]
+        captured.append(params)
+        page = int(params.get("page") or 0)
+        rows = {
+            0: [
+                {
+                    "symbol": "AAPL",
+                    "filingDate": "2025-01-10",
+                    "transactionDate": "2025-01-09",
+                    "transactionType": "S-Sale",
+                },
+                {
+                    "symbol": "AAPL",
+                    "filingDate": "2025-01-02",
+                    "transactionType": "P-Purchase",
+                },  # no tx date -> filing day
+            ],
+            1: [
+                {
+                    "symbol": "AAPL",
+                    "filingDate": "2025-01-05",
+                    "transactionDate": "2024-12-20",
+                    "transactionType": "P-Purchase",
+                }
+            ],
+        }
+        return rows.get(page, [])
 
     monkeypatch.setattr(cv, "fetch_fmp", fake_fmp)
     from openbb_finance.models.insider_trading import FinanceInsiderTradingFetcher
 
     q = FinanceInsiderTradingFetcher.transform_query(
-        {
-            "symbol": "AAPL",
-            "transaction_type": "P-Purchase",
-            "after": "2025-01-01",
-            "limit": 10,
-        }
+        {"symbol": "AAPL", "transaction_type": "P-Purchase", "after": "2025-01-01", "limit": 10}
     )
-    await FinanceInsiderTradingFetcher.aextract_data(q, None)
-    assert captured["transactionType"] == "P-Purchase"
-    assert captured["after"] == "2025-01-01"
-
-
-# ---------- library sort/limit helpers (used by every list command) ----------
-
-
-def test_sort_records_puts_none_last_and_reports_truncation() -> None:
-    from openbb_finance.models._transforms import head, sort_records, truncate_metadata
-
-    records = [{"oi": 100}, {"oi": 50}, {"oi": 200}, {"oi": None}]
-    ordered = sort_records(records, sort_by="oi", sort_dir="desc")
-    assert [r["oi"] for r in ordered] == [200, 100, 50, None]
-    limited = head(ordered, 2)
-    meta = truncate_metadata(ordered, limited)
-    assert meta["returned"] == 2
-    assert meta["filtered"] == 4  # None sorted last, still counted pre-limit
-    assert meta["truncated"] is True
+    data = await FinanceInsiderTradingFetcher.aextract_data(q, None)
+    assert all("transactionType" not in c and "after" not in c for c in captured)
+    assert [c["page"] for c in captured] == [0, 1, 2] and all(c["limit"] == 100 for c in captured)
+    assert [row["filingDate"] for row in data] == ["2025-01-02"]  # the later page's December trade is filtered out

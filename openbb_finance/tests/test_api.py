@@ -95,10 +95,10 @@ def test_command_names_follow_the_openbb_kebab_convention() -> None:
     names = _names()
     assert names == {n.replace("_", "-") for n in names}  # no underscores anywhere
     assert "economy.available-indicators" in names
-    assert "stocks.earnings-calendar" in names
-    assert "stocks.insider-trading" in names
+    assert "equity.earnings-calendar" in names
+    assert "equity.insider-trading" in names
     # The underscore spellings are gone: they would be a second, undocumented name for one Fetcher.
-    for underscore in ("economy.available_indicators", "stocks.earnings_calendar", "stocks.insider_trading"):
+    for underscore in ("economy.available_indicators", "equity.earnings_calendar", "equity.insider_trading"):
         assert underscore not in names
 
 
@@ -461,13 +461,36 @@ async def test_list_commands_return_everything_without_limit(monkeypatch: pytest
 
     async def fake_fetch_fmp(endpoint, **params):
         seen[f"fmp_{endpoint}"] = params
-        if endpoint == "sec-filings-8k":
-            return [{"filingDate": "2025-01-01", "reportUrl": "https://sec/x", "formType": "8-K"} for i in range(12)]
-        if endpoint == "senate-trades":
+        if params.get("page"):  # every paged endpoint ends after one page
+            return []
+        if endpoint == "sec-filings-search/symbol":
             return [
-                {"transactionDate": "2025-01-01", "lastName": "Doe", "type": "buy", "amount": "\$1,001-$15,000"}
+                {
+                    "acceptedDate": f"2025-01-{i + 1:02d} 10:00:00",
+                    "filingDate": "2025-01-01 00:00:00",
+                    "link": f"https://sec/{i}",
+                    "finalLink": f"https://sec/{i}/doc.htm",
+                    "formType": "8-K",
+                }
                 for i in range(12)
             ]
+        if endpoint == "senate-trades":
+            return [
+                {
+                    "symbol": "AAPL",
+                    "transactionDate": f"2025-01-{i + 1:02d}",
+                    "lastName": "Doe",
+                    "office": "Doe",
+                    "type": "buy",
+                    "amount": "\$1,001-$15,000",
+                    "link": f"https://s/{i}",
+                }
+                for i in range(12)
+            ]
+        if endpoint == "insider-trading/search":
+            # A trade row carries its filing date and link (the identifying fields the shape check
+            # requires); the generic rows below name no insider record.
+            return [{"symbol": "AAPL", "filingDate": "2025-01-01", "link": f"https://sec/{i}"} for i in range(12)]
         return [{"date": "2025-01-01", "symbol": "AAPL", "revenue": i} for i in range(12)]
 
     monkeypatch.setattr(cv, "fetch_fmp", fake_fetch_fmp)
@@ -484,20 +507,24 @@ async def test_list_commands_return_everything_without_limit(monkeypatch: pytest
     news = api.fetch("news.company", symbol="00700.HK", start_date="2026-01-01", end_date="2026-01-31", limit=50)
     assert len(news.records) == 50 and seen["news_limit"] is None and news.metadata["page"]["has_more"] is True
 
+    list_kwargs = {"equity.filings": {"from_date": "2024-01-01", "to_date": "2025-12-31"}}
     for name in (
-        "stocks.fundamental.income",
-        "stocks.fundamental.balance",
-        "stocks.fundamental.cash",
-        "stocks.fundamental.ratios",
-        "stocks.estimates",
-        "stocks.insider-trading",
-        "stocks.filings",
+        "equity.fundamental.income",
+        "equity.fundamental.balance",
+        "equity.fundamental.cash",
+        "equity.fundamental.ratios",
+        "equity.estimates",
+        "equity.insider-trading",
+        "equity.filings",
         "government.trades",
     ):
-        result = api.fetch(name, symbol="AAPL")
+        seen.clear()
+        result = api.fetch(name, symbol="AAPL", **list_kwargs.get(name, {}))
         assert len(result.records) == 12, name  # > old 5/10/50/100 caps
         endpoint = next(k for k in seen if k.startswith("fmp_"))
-        assert seen[endpoint]["limit"] is None, name
+        # Server-paginated endpoints send their fixed request size; the rest send no limit at all.
+        paged = endpoint in {"fmp_sec-filings-search/symbol", "fmp_senate-trades", "fmp_insider-trading/search"}
+        assert (seen[endpoint]["limit"] == 100) if paged else (seen[endpoint]["limit"] is None), name
 
 
 async def test_news_limit_is_a_total_across_merged_sources(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -559,20 +586,40 @@ async def test_fmp_lists_sort_on_resolved_aliases_before_truncating(monkeypatch:
     async def fake_fetch_fmp(endpoint, **params):
         if endpoint == "income-statement":
             return rows_old_to_new
-        if endpoint == "sec-filings-8k":
+        if endpoint == "sec-filings-search/symbol":
             return [
-                {"filingDate": "2024-01-01", "reportUrl": "https://sec/x", "formType": "8-K"},
-                {"filingDate": "2025-01-01", "reportUrl": "https://sec/y", "formType": "8-K"},
+                {
+                    "acceptedDate": "2024-01-01 10:00:00",
+                    "filingDate": "2024-01-01 00:00:00",
+                    "link": "https://sec/x",
+                    "finalLink": "https://sec/x/doc.htm",
+                    "formType": "8-K",
+                },
+                {
+                    "acceptedDate": "2025-01-01 10:00:00",
+                    "filingDate": "2025-01-01 00:00:00",
+                    "link": "https://sec/y",
+                    "finalLink": "https://sec/y/doc.htm",
+                    "formType": "8-K",
+                },
             ]
         return []
 
     monkeypatch.setattr(cv, "fetch_fmp", fake_fetch_fmp)
-    result = api.fetch("stocks.fundamental.income", symbol="AAPL", limit=1, sort_by="period_ending", sort_dir="desc")
+    result = api.fetch("equity.fundamental.income", symbol="AAPL", limit=1, sort_by="period_ending", sort_dir="desc")
     assert [r.period_ending.isoformat() for r in result.records] == ["2025-01-31"]
     assert result.metadata["sort_by"] == "period_ending" and result.metadata["filtered"] == 2
-    result = api.fetch("stocks.fundamental.income", symbol="AAPL", limit=1, sort_dir="asc")
+    result = api.fetch("equity.fundamental.income", symbol="AAPL", limit=1, sort_dir="asc")
     assert [r.period_ending.isoformat() for r in result.records] == ["2024-01-31"]
-    result = api.fetch("stocks.filings", symbol="AAPL", limit=1, sort_by="filing_date", sort_dir="desc")
+    result = api.fetch(
+        "equity.filings",
+        symbol="AAPL",
+        limit=1,
+        sort_by="filing_date",
+        sort_dir="desc",
+        from_date="2024-01-01",
+        to_date="2025-12-31",
+    )
     assert [r.filing_date.isoformat() for r in result.records] == ["2025-01-01"]
 
 
@@ -2078,3 +2125,32 @@ async def test_slow_oecd_request_does_not_block_the_event_loop(monkeypatch: pyte
 def test_error_detail_shape() -> None:
     detail = ErrorDetail(source="s", category="c", message="m")
     assert detail.as_dict() == {"source": "s", "category": "c", "message": "m"}
+
+
+async def test_ratios_ttm_period_maps_suffixed_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``period=ttm`` reads ``ratios-ttm`` and maps the TTM-suffixed upstream keys onto the standard names
+    (``netIncomePerEBTTTM`` included); the reporting period is TTM with no period end."""
+    seen: dict[str, Any] = {}
+
+    async def fake_fetch_fmp(endpoint, **params):
+        seen["endpoint"] = endpoint
+        seen.update(params)
+        return [
+            {
+                "symbol": "AAPL",
+                "currentRatioTTM": 1.02,
+                "netIncomePerEBTTTM": 0.83,
+                "debtToEquityRatioTTM": 1.87,
+                "dividendYieldTTM": 0.0042,
+                "priceToEarningsRatioTTM": 0.0,
+            }
+        ]
+
+    monkeypatch.setattr(cv, "fetch_fmp", fake_fetch_fmp)
+    result = api.fetch("equity.fundamental.ratios", symbol="AAPL", period="ttm", limit=None)
+    row = result.records[0]
+    assert seen["endpoint"] == "ratios-ttm" and seen["limit"] is None
+    assert row.current_ratio == 1.02 and row.net_income_per_ebt == 0.83
+    assert row.debt_to_equity_ratio == 1.87 and row.dividend_yield == 0.0042
+    assert row.price_to_earnings_ratio == 0.0 and row.fiscal_period == "TTM"
+    assert row.period_ending is None and row.fiscal_year is None

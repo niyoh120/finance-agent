@@ -14,8 +14,14 @@ from openbb_core.provider.utils.descriptions import QUERY_DESCRIPTIONS
 from pydantic import Field
 
 from openbb_finance.commands import command
+from openbb_finance.models._coverage import SourceCoverage, extracted_page, extraction_metadata
 from openbb_finance.models._cv_list import fetch_fmp_collected, finalize_list
-from openbb_finance.models._list_query import LIMIT_DESCRIPTION, SORT_BY_DESCRIPTION, SORT_DIR_DESCRIPTION
+from openbb_finance.models._list_query import (
+    LIMIT_DESCRIPTION,
+    SINGLE_ENTITY_OFFSET_FIELD,
+    SORT_BY_DESCRIPTION,
+    SORT_DIR_DESCRIPTION,
+)
 
 
 class FinanceAnalystEstimatesQueryParams(QueryParams):
@@ -24,6 +30,7 @@ class FinanceAnalystEstimatesQueryParams(QueryParams):
     symbol: str = Field(description=QUERY_DESCRIPTIONS.get("symbol", ""))
     period: Literal["annual", "quarter"] = Field(default="annual")
     limit: int | None = Field(default=None, ge=1, description=LIMIT_DESCRIPTION)
+    offset: int = Field(**SINGLE_ENTITY_OFFSET_FIELD)
     sort_by: Literal["date", "symbol"] = Field(default="date", description=SORT_BY_DESCRIPTION)
     sort_dir: Literal["asc", "desc"] = Field(default="desc", description=SORT_DIR_DESCRIPTION)
 
@@ -55,7 +62,7 @@ class FinanceAnalystEstimatesData(AnalystEstimatesData):
     }
 
 
-@command("stocks.estimates", "分析师预测（ConvexValue/FMP），按 date 降序")
+@command("equity.estimates", "分析师预测（ConvexValue/FMP），按 date 降序")
 class FinanceAnalystEstimatesFetcher(Fetcher[FinanceAnalystEstimatesQueryParams, list[FinanceAnalystEstimatesData]]):
     """Fetcher for ConvexValue/FMP analyst estimates."""
 
@@ -72,13 +79,18 @@ class FinanceAnalystEstimatesFetcher(Fetcher[FinanceAnalystEstimatesQueryParams,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         del credentials
-        return await fetch_fmp_collected(
+        coverage = SourceCoverage("convexvalue")
+        rows = await fetch_fmp_collected(
             "analyst-estimates",
             kwargs.get("collector"),
             symbol=query.symbol,
             period=query.period,
             limit=query.limit,
+            coverage=coverage,
         )
+        return extracted_page(
+            rows, None, coverage, collector=kwargs.get("collector")
+        )  # finalize_list slices and counts
 
     @staticmethod
     def transform_data(
@@ -87,10 +99,12 @@ class FinanceAnalystEstimatesFetcher(Fetcher[FinanceAnalystEstimatesQueryParams,
         **kwargs: Any,
     ) -> AnnotatedResult[list[FinanceAnalystEstimatesData]]:
         del kwargs
-        return finalize_list(
+        result = finalize_list(
             data,
             FinanceAnalystEstimatesData,
             sort_by=query.sort_by,
             sort_dir=query.sort_dir,
             limit=query.limit,
         )
+        extraction_metadata(data, into=result.metadata)
+        return result

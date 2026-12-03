@@ -37,24 +37,63 @@ class ConvexValueSource:
     # -- news: one page ---------------------------------------------------
 
     async def fetch_news_page(
-        self, symbols: str | None, *, start: date, end: date, page: int, latest: bool = False
+        self,
+        symbols: str | None,
+        *,
+        start: date,
+        end: date,
+        page: int,
+        latest: bool = False,
+        feed: str = "stock",
     ) -> list[dict[str, Any]]:
-        """One page of FMP ``news/stock`` (``symbols``) or ``news/stock-latest``.
+        """One page of an FMP symbol news feed: ``news/<feed>`` (dated, ``symbols``) or ``news/<feed>-latest``.
 
-        FMP buckets articles by **America/New_York** dates, so the caller
-        passes New-York dates that cover the UTC window and filters rows on
-        the UTC instant afterwards (``normalize_fmp_news`` converts).
+        ``feed`` is ``stock`` (default) or ``press-releases``. FMP buckets
+        articles by **America/New_York** dates, so the caller passes New-York
+        dates that cover the UTC window and filters rows on the UTC instant
+        afterwards (``normalize_fmp_news`` converts).
         """
         if latest:
-            return await self.fetch_latest_page("news/stock-latest", start, end, page)
+            return await self.fetch_latest_page(f"news/{feed}-latest", start, end, page)
+        endpoint = f"news/{feed}"
         payload = await _cv.fetch_fmp(
-            "news/stock",
+            endpoint,
             **{"symbols": symbols, "from": _iso(start), "to": _iso(end), "page": page, "limit": FMP_NEWS_PAGE_SIZE},
         )
-        return [normalize_fmp_news(row) for row in _rows(payload)]
+        return _rows(payload, endpoint, transform=normalize_fmp_news)
 
-    async def fetch_world_news_page(self, *, start: date | None, end: date | None, page: int) -> list[dict[str, Any]]:
-        return await self.fetch_latest_page("news/general-latest", start, end, page)
+    async def fetch_world_news_page(
+        self, *, start: date | None, end: date | None, page: int, feed: str = "general"
+    ) -> list[dict[str, Any]]:
+        """One page of a world feed: ``news/<feed>-latest`` (``general`` / ``forex`` / ``crypto``).
+
+        ``forex`` and ``crypto`` accept an optional ``symbols`` (the command passes it as the query symbol).
+        """
+        return await self.fetch_latest_page(f"news/{feed}-latest", start, end, page)
+
+    async def fetch_world_feed_page(
+        self, *, feed: str, symbols: str | None, start: date | None, end: date | None, page: int
+    ) -> list[dict[str, Any]]:
+        """One page of a forex / crypto feed.
+
+        With ``symbols`` (a pair such as ``EURUSD`` / ``BTCUSD``): ``news/<feed>`` (the dated symbol feed,
+        ``symbols`` + ``from``/``to``). Without: ``news/<feed>-latest`` (the whole market's latest page).
+        """
+        if not symbols:
+            return await self.fetch_latest_page(f"news/{feed}-latest", start, end, page)
+        if start is None or end is None:
+            raise ValueError(f"news/{feed} with symbols needs both from and to dates")
+        endpoint = f"news/{feed}"
+        payload = await _cv.fetch_fmp(
+            endpoint,
+            **{"symbols": symbols, "from": _iso(start), "to": _iso(end), "page": page, "limit": FMP_NEWS_PAGE_SIZE},
+        )
+        return _rows(payload, endpoint, transform=normalize_fmp_news)
+
+    async def fetch_fmp_articles_page(self, *, page: int) -> list[dict[str, Any]]:
+        """One page of ``fmp-articles`` (FMP's own editorial articles; undated, newest first)."""
+        payload = await _cv.fetch_fmp("fmp-articles", page=page, limit=FMP_NEWS_PAGE_SIZE)
+        return _rows(payload, "fmp-articles", transform=normalize_fmp_article)
 
     async def fetch_latest_page(
         self, endpoint: str, start: date | None, end: date | None, page: int
@@ -72,7 +111,7 @@ class ConvexValueSource:
         if start is not None and end is not None:
             body.update({"from": _iso(start), "to": _iso(end)})
         payload = await _cv.fetch_fmp(endpoint, **body)
-        return [normalize_fmp_news(row) for row in _rows(payload)]
+        return _rows(payload, endpoint, transform=normalize_fmp_news)
 
     # -- economic calendar: one segment page ------------------------------
 
@@ -84,25 +123,54 @@ class ConvexValueSource:
             "economic-calendar",
             **{"from": _iso(start), "to": _iso(end), "page": page, "country": country},
         )
-        return [normalize_fmp_economic_event(row) for row in _rows(payload)]
+        return _rows(payload, "economic-calendar", transform=normalize_fmp_economic_event)
 
     # -- earnings calendar: one segment page ------------------------------
 
     async def fetch_earnings_calendar_page(self, *, start: date, end: date, page: int) -> list[dict[str, Any]]:
         payload = await _cv.fetch_fmp("earnings-calendar", **{"from": _iso(start), "to": _iso(end), "page": page})
-        return [normalize_fmp_earnings(row) for row in _rows(payload)]
+        return _rows(payload, "earnings-calendar", transform=normalize_fmp_earnings)
 
     # -- reference catalogues ---------------------------------------------
 
     async def fetch_available_exchanges(self) -> list[dict[str, Any]]:
         """FMP ``available-exchanges``: ``countryCode`` + ``symbolSuffix`` per exchange."""
         payload = await _cv.fetch_fmp("available-exchanges")
-        return _rows(payload)
+        return _rows(payload, "available-exchanges")
 
     async def fetch_profile(self, symbol: str) -> dict[str, Any] | None:
         payload = await _cv.fetch_fmp("profile", symbol=symbol)
-        rows = _rows(payload)
-        return rows[0] if rows else None
+        rows = _rows(payload, "profile")
+        return rows[0] if rows else None  # a mixed page keeps its valid row
+
+    # -- search and directories ------------------------------------------------
+
+    async def fetch_equity_search(self, query: str, is_symbol: bool | None = None) -> list[dict[str, Any]]:
+        """FMP ``search-symbol`` (``is_symbol``) or ``search-name``; the upstream caps a page at 500 rows.
+
+        An empty query is skipped (returns ``[]`` without a request): the search endpoints answer the
+        whole directory for a blank keyword, which the plain search mode must never pull.
+        """
+        text = (query or "").strip()
+        if not text:
+            return []
+        endpoint = "search-symbol" if is_symbol else "search-name"
+        payload = await _cv.fetch_fmp(endpoint, query=text, limit=SEARCH_PAGE_SIZE)
+        return _rows(payload, endpoint, transform=_search_row)
+
+    async def fetch_directory(self, kind: str) -> list[dict[str, Any]]:
+        """The whole ``stock-list`` / ``etf-list`` snapshot.
+
+        The endpoints ignore ``limit`` and answer tens of thousands of rows.
+        """
+        endpoint = "stock-list" if kind == "stock" else "etf-list"
+        payload = await _cv.fetch_fmp(endpoint)
+        return _rows(payload, endpoint, transform=_directory_row)
+
+    async def fetch_index_list(self) -> list[dict[str, Any]]:
+        """FMP ``index-list`` (429 rows live): ``symbol`` / ``name`` / ``exchange`` / ``currency``."""
+        payload = await _cv.fetch_fmp("index-list")
+        return _rows(payload, "index-list")
 
 
 def _iso(day: date) -> str:
@@ -113,20 +181,43 @@ class ConvexValuePayloadError(_cv.ConvexValueError):
     """The endpoint answered 200 with something other than the documented JSON array."""
 
 
-def _rows(payload: Any) -> list[dict[str, Any]]:
+class ConvexValueMixedRows(ConvexValuePayloadError):
+    """A page mixed valid rows with malformed ones: the valid rows are kept, the bad ones are a reported gap.
+
+    ``rows`` are the valid rows in their upstream order; ``bad`` counts the malformed entries.
+    """
+
+    def __init__(self, endpoint: str, rows: list[dict[str, Any]], bad: int) -> None:
+        super().__init__(f"FMP endpoint {endpoint} returned {bad} malformed row(s) among {len(rows) + bad}")
+        self.rows = rows
+        self.bad = bad
+
+
+def _rows(payload: Any, endpoint: str, transform: Any = None) -> list[dict[str, Any]]:
     """FMP stable endpoints answer with a JSON array; any other shape is a failed request.
 
     An error object (``{"Error Message": ...}``) or a string must never be
-    mistaken for an empty page: that would silently report "nothing here".
+    mistaken for an empty page: that would silently report "nothing here". A
+    page mixing valid and malformed rows raises :class:`ConvexValueMixedRows`
+    carrying its valid rows — already passed through *transform*, so the rows
+    the driver keeps are exactly the rows a clean page would have produced.
+    *endpoint* names the CV path (for the identifying-field check and the messages).
     """
-    if isinstance(payload, list):
-        rows = [row for row in payload if isinstance(row, dict)]
-        if not rows and payload:  # e.g. [42]: a page of non-objects is not "nothing here"
-            raise ConvexValuePayloadError(f"FMP endpoint returned {len(payload)} non-object row(s) instead of records")
-        return rows
-    raise ConvexValuePayloadError(
-        f"FMP endpoint returned {type(payload).__name__} instead of a list: {str(payload)[:120]}"
-    )
+    from openbb_finance.models._fmp import payload_rows
+
+    return payload_rows(payload, endpoint, strict=True, transform=transform)
+
+
+#: ``search-symbol`` / ``search-name`` cap one page at 500 rows (live, 2026-11-30); beyond it the total is unknown.
+SEARCH_PAGE_SIZE = 500
+
+
+def _search_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {"symbol": row.get("symbol"), "name": row.get("name") or row.get("companyName"), "source": "convexvalue"}
+
+
+def _directory_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {"symbol": row.get("symbol"), "name": row.get("name") or row.get("companyName"), "source": "convexvalue"}
 
 
 def _api_key_available(config_key: str | None) -> bool:
@@ -184,6 +275,33 @@ def normalize_fmp_news(row: dict[str, Any]) -> dict[str, Any]:
         "symbols": _text(row.get("symbol")),
         "source": "convexvalue",
         "publisher": _text(row.get("publisher")),
+    }
+
+
+def normalize_fmp_article(row: dict[str, Any]) -> dict[str, Any]:
+    """``fmp-articles`` row -> news row (``date/link/content/author/image/site`` -> the standard names).
+
+    The article feed prints ``date`` without an offset (live: ``2026-11-27 17:00:37``); the plan fixes the
+    convention for this stream: an offset-free stamp is America/New_York (disclosed in the command notes).
+    ``content`` is the article body (HTML); ``tickers`` is ``NASDAQ:TSLA``-style and is kept as ``symbols``.
+    """
+    from openbb_finance.models._windows import new_york_naive_as_utc
+
+    moment = new_york_naive_as_utc(str(row.get("date") or ""))
+    tickers = _text(row.get("tickers"))
+    if tickers:
+        tickers = ",".join(part.split(":")[-1] for part in tickers.split(","))
+    return {
+        "date": moment,
+        "title": str(row.get("title") or ""),
+        "author": _text(row.get("author")),
+        "excerpt": None,
+        "body": _text(row.get("content")),
+        "images": _text(row.get("image")),
+        "url": _text(row.get("link")) or "",
+        "symbols": tickers,
+        "source": "convexvalue",
+        "publisher": _text(row.get("site")),
     }
 
 
