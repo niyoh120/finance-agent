@@ -7,8 +7,8 @@
 响应前 20 字节为位图回显，随后 total(4B)、行数(2B)、每行
 固定 68 字节（market 2 + code 22 + name 44）+ 每激活字段 4 字节。
 
-本服务固定请求 COMMON 字段集（OHLC + 昨收 + 量额 + 买卖一档），
-避免把参考 SDK 全量 160+ 字段带入公开契约。
+本服务对外报价默认请求固定全集 QUOTE_FIELDS（OHLC + 昨收 + 量额 +
+买卖一档等 17 项），避免把参考 SDK 全量 160+ 字段带入公开契约。
 """
 
 from __future__ import annotations

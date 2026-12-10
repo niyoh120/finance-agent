@@ -27,6 +27,7 @@ from ...models import MacQuote, MacSymbolInfo, Transaction
 from ..base import Command
 from .bitmap import (
     BITMAP_SIZE,
+    QUOTE_FIELDS,
     FieldBit,
     build_bitmap,
     decode_field_value,
@@ -132,7 +133,11 @@ class MacSymbolBarCmd(Command[list]):
 
 
 class MacSymbolQuotesCmd(Command[list[MacQuote]]):
-    """MAC 族批量报价（0x122B，字段位图模式）。"""
+    """MAC 族批量报价（0x122B，字段位图模式）。
+
+    ``fields`` 缺省请求服务固定全集 ``QUOTE_FIELDS``；显式传入子集或空元组
+    原样保留（空元组 = 全零位图 = 仅回代码/名称的身份行）。
+    """
 
     def __init__(
         self,
@@ -144,7 +149,7 @@ class MacSymbolQuotesCmd(Command[list[MacQuote]]):
         if len(stocks) > MAC_QUOTES_MAX_BATCH:
             raise ValueError(f"单次最多查询 {MAC_QUOTES_MAX_BATCH} 只")
         self.stocks = stocks
-        self.fields = fields or ()
+        self.fields = QUOTE_FIELDS if fields is None else tuple(fields)
         self._bitmap = build_bitmap(self.fields)
 
     def render(self, head_flag: int) -> bytes:

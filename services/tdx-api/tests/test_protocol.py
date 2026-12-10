@@ -116,6 +116,29 @@ def test_request_frames_match_reference_golden_bytes(golden_key: str, frame_byte
     assert frame_bytes.hex() == GOLDEN[golden_key]
 
 
+def test_mac_quotes_default_fields_match_golden_bitmap():
+    """回归：省略 fields 时请求全集位图，生产同款调用方式得到可解码字段位图。
+
+    线上缺陷：旧构造器把 None 转成 ()，render 发送全零位图，真实服务器按
+    位图回显后解码出 0 个字段，/quotes 仅剩代码/名称（17 个行情字段全 null）。
+    黄金帧 mac_quotes 位图 ff03 1e07 即全集 17 位，构造器默认值必须产出同一位图。
+    """
+    frame = MacSymbolQuotesCmd([(0, "000001"), (1, "600000")]).render(0x1C)
+    assert frame.hex() == GOLDEN["mac_quotes"]
+    # 位图区域逐字节一致（真实服务器按位图回显并决定响应行长）。
+    assert frame[12:32] == MacSymbolQuotesCmd([(0, "000001")])._bitmap
+
+
+def test_mac_quotes_explicit_fields_preserved():
+    """显式子集/空元组原样保留：调用方自选字段仍生效。"""
+    subset = (QUOTE_FIELDS[0], QUOTE_FIELDS[4])  # PRE_CLOSE + CLOSE
+    frame = MacSymbolQuotesCmd([(1, "600000")], subset).render(0x1C)
+    assert frame[12:32] == bytes.fromhex("1100000000000000000000000000000000000000")
+    empty = MacSymbolQuotesCmd([(1, "600000")], ()).render(0x1C)
+    assert empty[12:32] == bytes(20)
+    assert len(empty) == len(frame)  # 位图不影响请求帧长，只影响响应行长
+
+
 def test_setup_commands_match_reference():
     """三条握手命令为参考实现（pytdx 血统）逐字常量。"""
     assert [c.hex() for c in SETUP_COMMANDS] == [
